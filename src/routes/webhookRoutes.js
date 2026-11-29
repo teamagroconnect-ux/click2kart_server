@@ -1,7 +1,10 @@
 import express from "express";
 import crypto from "crypto";
+import Order from "../models/Order.js";
+import Distributor from "../models/Distributor.js";
 import { confirmOrderPayment } from "../services/orderPayment.service.js";
 import { processSuccessfulRepayment } from "../services/credit.service.js";
+import { mapRazorpayAccountStatus } from "../services/razorpayRoute.service.js";
 
 const router = express.Router();
 
@@ -59,6 +62,51 @@ router.post("/razorpay", async (req, res) => {
           });
         } catch (err) {
           // May not be a credit repayment; ignore not_found error
+        }
+      }
+    }
+
+    // 3. Razorpay Route Transfer settled / processed / failed
+    if (event === "transfer.processed" || event === "transfer.settled" || event === "transfer.failed") {
+      const transfer = payload?.payload?.transfer?.entity;
+      if (transfer?.id) {
+        const order = await Order.findOne({
+          $or: [
+            { "splitDetails.transferId": transfer.id },
+            { razorpayPaymentId: transfer.source, "splitDetails.enabled": true }
+          ]
+        });
+        if (order && order.splitDetails?.enabled) {
+          order.splitDetails.transferId = transfer.id;
+          if (event === "transfer.failed") {
+            order.splitDetails.status = "FAILED";
+            order.splitDetails.error = transfer.error?.description || "Transfer failed";
+          } else {
+            order.splitDetails.status = "SETTLED";
+            order.splitDetails.settledAt = new Date();
+          }
+          await order.save();
+        }
+      }
+    }
+
+    // 4. Razorpay Route Linked Account status sync
+    if (event.startsWith("account.")) {
+      const acc = payload?.payload?.account?.entity;
+      if (acc?.id) {
+        const distributor = await Distributor.findOne({ razorpayAccountId: acc.id });
+        if (distributor) {
+          if (event === "account.activated") {
+            distributor.razorpayAccountStatus = "ACTIVATED";
+            distributor.razorpayLastError = "";
+          } else if (event === "account.needs_clarification") {
+            distributor.razorpayAccountStatus = "NEEDS_CLARIFICATION";
+          } else if (event === "account.suspended" || event === "account.rejected") {
+            distributor.razorpayAccountStatus = "FAILED";
+          } else if (acc.status) {
+            distributor.razorpayAccountStatus = mapRazorpayAccountStatus(acc.status);
+          }
+          await distributor.save();
         }
       }
     }

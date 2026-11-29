@@ -25,6 +25,12 @@ import {
   computeDistributorFinancials,
   addStockToDistributorFromOrder
 } from "../services/distributorInventory.service.js";
+import {
+  buildDistributorRazorpaySplitPlan,
+  attachTransferIdFromPayment,
+  settleDistributorOrderOnDelivery,
+  reverseDistributorWalletOnCancel
+} from "../services/razorpayRoute.service.js";
 
 const isAdmin = (req) => {
   try {
@@ -541,15 +547,37 @@ router.post("/", auth, requireRole("customer"), async (req, res) => {
   }
 
   let razorpayOrder = null;
+  let splitPlan = {
+    transfers: [],
+    distributorSplitDetails: { enabled: false, status: "NONE" }
+  };
   if (paymentMethod === "RAZORPAY" || paymentMethod === "COD_20") {
     try {
+      const distGrp = routed.groups.find((g) => g.fulfillmentType === "DISTRIBUTOR");
+      const admGrp = routed.groups.find((g) => g.fulfillmentType === "ADMIN");
+      const distOnline = distGrp
+        ? (paymentMethod === "COD_20" ? Number((distGrp.payable * 0.2).toFixed(2)) : distGrp.payable)
+        : 0;
+      const admOnline = admGrp
+        ? (paymentMethod === "COD_20" ? Number((admGrp.payable * 0.2).toFixed(2)) : admGrp.payable)
+        : 0;
+
+      splitPlan = buildDistributorRazorpaySplitPlan({
+        distributor: routed.distributor,
+        distributorOnlineAmount: distOnline,
+        adminOnlineAmount: admOnline,
+        settings,
+        orderRef: routed.splitGroupId || `C2K_${Date.now()}`
+      });
+
       const amountPaise = paymentMethod === "COD_20"
         ? Math.round(payableTotal * 0.2 * 100)
         : Math.round(payableTotal * 100);
       razorpayOrder = await razorpay.orders.create({
         amount: amountPaise,
         currency: "INR",
-        receipt: `receipt_${Date.now()}`
+        receipt: `receipt_${Date.now()}`,
+        ...(splitPlan.transfers.length > 0 ? { transfers: splitPlan.transfers } : {})
       });
     } catch (err) {
       console.error("Razorpay Order Creation Failed:", err);
@@ -588,6 +616,10 @@ router.post("/", auth, requireRole("customer"), async (req, res) => {
       assignedDistributor: grp.assignedDistributor,
       splitGroupId: grp.splitGroupId,
       distributorFinancials: grp.distributorFinancials,
+      splitDetails:
+        grp.fulfillmentType === "DISTRIBUTOR" && ["RAZORPAY", "COD_20"].includes(paymentMethod)
+          ? splitPlan.distributorSplitDetails
+          : { enabled: false, status: "NONE" },
       customer: { id: cust._id, name: cust.name, phone: cust.phone, email: cust.email || "" },
       shippingAddress: {
         line1: cust.kyc?.addressLine1 || cust.address || "",
@@ -710,7 +742,7 @@ router.post("/prepare-payment", auth, requireRole("customer"), async (req, res) 
   if (!Array.isArray(items) || items.length === 0) return res.status(400).json({ error: "no_items" });
   if (!["RAZORPAY", "COD_20"].includes(paymentMethod)) return res.status(400).json({ error: "invalid_payment_method" });
 
-  const custKyc = await Customer.findById(req.user.id).select("isKycComplete kyc");
+  const custKyc = await Customer.findById(req.user.id).select("isKycComplete kyc distributorId isCreditEnabled availableCredit");
   if (!custKyc) return res.status(404).json({ error: "customer_not_found" });
   if (!custKyc.isKycComplete || custKyc.kyc?.status !== "VERIFIED") {
     return res.status(403).json({
@@ -734,18 +766,53 @@ router.post("/prepare-payment", auth, requireRole("customer"), async (req, res) 
     const minAmount = Number(settings.minimumOrderAmount || 5000);
     if (totals.total < minAmount) return res.status(400).json({ error: "min_order_not_met", minAmount });
 
-    const { finalAmount: payableTotal } = await validateAndApplyCoupon(couponCode, totals.total);
+    const { discount: coupDiscount, finalAmount: payableTotal } = await validateAndApplyCoupon(couponCode, totals.total);
+
+    let routed;
+    try {
+      routed = await buildRoutedOrderGroups({ cust: custKyc, items, products, couponDiscount: coupDiscount });
+    } catch (routeErr) {
+      return res.status(routeErr.statusCode || 400).json({ error: routeErr.message || "stock_changed" });
+    }
 
     let creditToUse = 0;
     let netPayable = payableTotal;
 
     if (applyCredit && paymentMethod === "RAZORPAY") {
-      const cust = await Customer.findById(req.user.id).select("isCreditEnabled availableCredit");
-      if (cust?.isCreditEnabled && (cust.availableCredit || 0) > 0) {
-        creditToUse = Math.min(Number(cust.availableCredit || 0), payableTotal);
+      if (custKyc?.isCreditEnabled && (custKyc.availableCredit || 0) > 0) {
+        creditToUse = Math.min(Number(custKyc.availableCredit || 0), payableTotal);
         netPayable = Math.max(0, payableTotal - creditToUse);
       }
     }
+
+    // Allocate credit across routed groups using the exact same formula as create-after-verify
+    let remainingCredit = creditToUse;
+    let distOnline = 0;
+    let adminOnline = 0;
+    routed.groups.forEach((grp, idx) => {
+      const isLast = idx === routed.groups.length - 1;
+      let grpCredit = 0;
+      if (creditToUse > 0) {
+        grpCredit = isLast
+          ? Number(remainingCredit.toFixed(2))
+          : Number(((payableTotal > 0 ? (grp.payable / payableTotal) : 0) * creditToUse).toFixed(2));
+        grpCredit = Math.min(grpCredit, grp.payable, remainingCredit);
+        remainingCredit = Math.max(0, remainingCredit - grpCredit);
+      }
+      const grpOnline = paymentMethod === "COD_20"
+        ? Number((grp.payable * 0.2).toFixed(2))
+        : Number(Math.max(0, grp.payable - grpCredit).toFixed(2));
+      if (grp.fulfillmentType === "DISTRIBUTOR") distOnline += grpOnline;
+      else adminOnline += grpOnline;
+    });
+
+    const splitPlan = buildDistributorRazorpaySplitPlan({
+      distributor: routed.distributor,
+      distributorOnlineAmount: distOnline,
+      adminOnlineAmount: adminOnline,
+      settings,
+      orderRef: routed.splitGroupId || `C2K_PREP_${Date.now()}`
+    });
 
     const amountPaise = paymentMethod === "COD_20"
       ? Math.round(payableTotal * 0.2 * 100)
@@ -754,9 +821,21 @@ router.post("/prepare-payment", auth, requireRole("customer"), async (req, res) 
     if (!Number.isFinite(amountPaise) || amountPaise <= 0) {
       return res.status(400).json({ error: "invalid_amount" });
     }
-    const rp = await razorpay.orders.create({ amount: amountPaise, currency: "INR", receipt: `prepay_${Date.now()}` });
+    const rp = await razorpay.orders.create({
+      amount: amountPaise,
+      currency: "INR",
+      receipt: `prepay_${Date.now()}`,
+      ...(splitPlan.transfers.length > 0 ? { transfers: splitPlan.transfers } : {})
+    });
     const checksum = crypto.createHash("sha256").update(JSON.stringify({ items, paymentMethod, amountPaise, creditToUse })).digest("hex");
-    return res.json({ razorpayOrderId: rp.id, amountPaise: rp.amount, creditToUse, netPayable, checksum });
+    return res.json({
+      razorpayOrderId: rp.id,
+      amountPaise: rp.amount,
+      creditToUse,
+      netPayable,
+      easySplitActive: splitPlan.transfers.length > 0,
+      checksum
+    });
   } catch (e) {
     console.error("Prepare payment failed:", e?.response?.data || e?.message || e);
     return res.status(500).json({ error: "payment_initiation_failed" });
@@ -839,13 +918,8 @@ router.post("/create-after-verify", auth, requireRole("customer"), async (req, r
     }
 
     let remainingCredit = totalCreditToUse;
-    const createdOrders = [];
-
-    for (let idx = 0; idx < routed.groups.length; idx++) {
-      const grp = routed.groups[idx];
+    const allocatedGroups = routed.groups.map((grp, idx) => {
       const isLast = idx === routed.groups.length - 1;
-      const newOrderId = new mongoose.Types.ObjectId();
-
       let groupCredit = 0;
       if (totalCreditToUse > 0) {
         groupCredit = isLast
@@ -854,20 +928,47 @@ router.post("/create-after-verify", auth, requireRole("customer"), async (req, r
         groupCredit = Math.min(groupCredit, grp.payable, remainingCredit);
         remainingCredit = Math.max(0, remainingCredit - groupCredit);
       }
+      const groupOnline = paymentMethod === "COD_20"
+        ? Number((grp.payable * 0.2).toFixed(2))
+        : Number(Math.max(0, grp.payable - groupCredit).toFixed(2));
+      return { grp, groupCredit, groupOnline };
+    });
 
+    const distOnlineTotal = allocatedGroups
+      .filter((x) => x.grp.fulfillmentType === "DISTRIBUTOR")
+      .reduce((s, x) => s + x.groupOnline, 0);
+    const adminOnlineTotal = allocatedGroups
+      .filter((x) => x.grp.fulfillmentType !== "DISTRIBUTOR")
+      .reduce((s, x) => s + x.groupOnline, 0);
+
+    const splitPlan = buildDistributorRazorpaySplitPlan({
+      distributor: routed.distributor,
+      distributorOnlineAmount: distOnlineTotal,
+      adminOnlineAmount: adminOnlineTotal,
+      settings,
+      orderRef: routed.splitGroupId || razorpay_order_id
+    });
+
+    const createdOrders = [];
+
+    for (let idx = 0; idx < allocatedGroups.length; idx++) {
+      const { grp, groupCredit } = allocatedGroups[idx];
+      const newOrderId = new mongoose.Types.ObjectId();
+
+      let actualGroupCredit = groupCredit;
       let creditTxnId = undefined;
-      if (groupCredit > 0) {
+      if (actualGroupCredit > 0) {
         try {
           const { ledger } = await deductCreditForOrder({
             customerId: cust._id,
             orderId: newOrderId,
-            orderTotal: groupCredit,
+            orderTotal: actualGroupCredit,
             customerName: cust.name
           });
           creditTxnId = ledger._id;
         } catch (cErr) {
           console.error("Credit deduction in split Razorpay failed:", cErr);
-          groupCredit = 0;
+          actualGroupCredit = 0;
         }
       }
 
@@ -878,6 +979,10 @@ router.post("/create-after-verify", auth, requireRole("customer"), async (req, r
         assignedDistributor: grp.assignedDistributor,
         splitGroupId: grp.splitGroupId,
         distributorFinancials: grp.distributorFinancials,
+        splitDetails:
+          grp.fulfillmentType === "DISTRIBUTOR"
+            ? splitPlan.distributorSplitDetails
+            : { enabled: false, status: "NONE" },
         customer: { id: cust._id, name: cust.name, phone: cust.phone, email: cust.email || "" },
         shippingAddress: {
           line1: cust.kyc?.addressLine1 || cust.address || "",
@@ -901,16 +1006,16 @@ router.post("/create-after-verify", auth, requireRole("customer"), async (req, r
         couponCode: couponCode?.toUpperCase() || "",
         couponDiscount: grp.couponDiscount,
         status: "CONFIRMED",
-        paymentMethod: groupCredit > 0 && groupCredit >= grp.payable ? "CREDIT" : paymentMethod,
+        paymentMethod: actualGroupCredit > 0 && actualGroupCredit >= grp.payable ? "CREDIT" : paymentMethod,
         paymentStatus: paymentMethod === "COD_20" ? "PARTIAL" : "PAID",
         deliveryChannel,
         localDelivery: deliveryChannel === "LOCAL_DELIVERY" ? { status: "PENDING" } : undefined,
         creditTxnId,
-        creditAmountUsed: groupCredit,
-        creditTerms: groupCredit > 0 ? (creditTerms || undefined) : undefined,
-        splitPayment: groupCredit > 0 ? {
-          creditAmount: groupCredit,
-          onlineAmount: Math.max(0, grp.payable - groupCredit),
+        creditAmountUsed: actualGroupCredit,
+        creditTerms: actualGroupCredit > 0 ? (creditTerms || undefined) : undefined,
+        splitPayment: actualGroupCredit > 0 ? {
+          creditAmount: actualGroupCredit,
+          onlineAmount: Math.max(0, grp.payable - actualGroupCredit),
           onlineMethod: "RAZORPAY"
         } : undefined,
         razorpayOrderId: razorpay_order_id,
@@ -922,6 +1027,12 @@ router.post("/create-after-verify", auth, requireRole("customer"), async (req, r
         codDueAmount: paymentMethod === "COD_20" ? Number((grp.payable * 0.8).toFixed(2)) : 0,
         userDiscount: { discountType: "PERCENT", value: 0, amount: grp.couponDiscount }
       });
+
+      if (doc.splitDetails?.enabled) {
+        try {
+          await attachTransferIdFromPayment(doc);
+        } catch {}
+      }
 
       try {
         await deductInventoryForOrder(doc, { id: cust._id, role: "customer" });
@@ -937,7 +1048,7 @@ router.post("/create-after-verify", auth, requireRole("customer"), async (req, r
             variantSku: it.variantSku ? String(it.variantSku) : undefined,
             quantity: it.quantity
           })),
-          paymentType: groupCredit > 0 && groupCredit >= grp.payable ? "CREDIT" : paymentMethod,
+          paymentType: actualGroupCredit > 0 && actualGroupCredit >= grp.payable ? "CREDIT" : paymentMethod,
           existingOrderId: doc._id
         });
       } catch {}
@@ -1025,6 +1136,12 @@ router.post("/verify-payment", async (req, res) => {
     order.razorpayPaymentId = razorpay_payment_id;
     order.razorpaySignature = razorpay_signature;
     await order.save();
+
+    if (order.splitDetails?.enabled) {
+      try {
+        await attachTransferIdFromPayment(order);
+      } catch {}
+    }
 
     if (order.paymentMethod === "RAZORPAY") {
       try {
@@ -1734,6 +1851,13 @@ router.patch("/:id/status", auth, requireRole("admin"), async (req, res) => {
         console.error("Failed to restore stock on admin cancel:", stockErr);
       }
 
+      // Reverse Distributor wallet/split if this routed order was credited before
+      try {
+        await reverseDistributorWalletOnCancel(order);
+      } catch (revDistErr) {
+        console.error("Failed to reverse distributor wallet on cancel:", revDistErr);
+      }
+
       // Send cancellation email to retailer/distributor
       try {
         sendRetailerOrderEmail({
@@ -1744,12 +1868,26 @@ router.patch("/:id/status", auth, requireRole("admin"), async (req, res) => {
       } catch (emailErr) {
         console.error("Failed to send admin cancellation email:", emailErr);
       }
+    } else if (status === "RETURNED") {
+      try {
+        await reverseDistributorWalletOnCancel(order);
+      } catch (revDistErr) {
+        console.error("Failed to reverse distributor wallet on return:", revDistErr);
+      }
     } else if ((status === "DELIVERED" || status === "FULFILLED") && order.orderSource === "DISTRIBUTOR") {
+      await order.save();
       // Auto-credit Distributor's read-only inventory when Admin marks purchase order DELIVERED/FULFILLED
       try {
         await addStockToDistributorFromOrder(order, { id: req.user?.id, role: req.user?.role || "admin" });
       } catch (distStockErr) {
         console.error("Failed to credit distributor inventory:", distStockErr);
+      }
+    } else if ((status === "DELIVERED" || status === "FULFILLED") && order.orderSource === "RETAILER" && order.fulfillmentType === "DISTRIBUTOR") {
+      await order.save();
+      try {
+        await settleDistributorOrderOnDelivery(order);
+      } catch (distSettleErr) {
+        console.error("Failed to settle distributor wallet/split on status update:", distSettleErr);
       }
     }
 
@@ -1822,6 +1960,12 @@ router.post("/:id/cancel", auth, requireRole("customer"), async (req, res) => {
     await restoreInventoryForOrder(order, { id: cust._id.toString(), role: "customer" }, reason || "Cancelled by retailer request");
   } catch (stockErr) {
     console.error("Failed to restore stock on customer cancel:", stockErr);
+  }
+
+  try {
+    await reverseDistributorWalletOnCancel(order);
+  } catch (revDistErr) {
+    console.error("Failed to reverse distributor wallet on customer cancel:", revDistErr);
   }
 
   try {
@@ -1936,6 +2080,12 @@ router.patch("/:id/deliver", auth, requireRole("admin"), async (req, res) => {
       await addStockToDistributorFromOrder(order, { id: req.user?.id, role: req.user?.role || "admin" });
     } catch (distStockErr) {
       console.error("Failed to credit distributor inventory on deliver:", distStockErr);
+    }
+  } else if (order.orderSource === "RETAILER" && order.fulfillmentType === "DISTRIBUTOR") {
+    try {
+      await settleDistributorOrderOnDelivery(order);
+    } catch (distSettleErr) {
+      console.error("Failed to settle distributor wallet/split on deliver:", distSettleErr);
     }
   }
   try {
@@ -2113,6 +2263,12 @@ router.patch("/:id/local-delivery", auth, requireRole("admin"), async (req, res)
       await addStockToDistributorFromOrder(order, { id: req.user?.id, role: req.user?.role || "admin" });
     } catch (distStockErr) {
       console.error("Failed to credit distributor inventory on local deliver:", distStockErr);
+    }
+  } else if (status === "DELIVERED" && order.orderSource === "RETAILER" && order.fulfillmentType === "DISTRIBUTOR") {
+    try {
+      await settleDistributorOrderOnDelivery(order);
+    } catch (distSettleErr) {
+      console.error("Failed to settle distributor wallet/split on local deliver:", distSettleErr);
     }
   }
 

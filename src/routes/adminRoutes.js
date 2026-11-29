@@ -229,6 +229,13 @@ router.put("/settings", auth, requireRole("admin"), async (req, res) => {
             ...(settings.bankDetails?.toObject?.() || settings.bankDetails || {}),
             ...req.body.bankDetails
           };
+        } else if (key === "distributorPlatformFeePercent") {
+          const val = Number(req.body[key]);
+          settings.distributorPlatformFeePercent = Number.isFinite(val) ? Math.min(100, Math.max(0, val)) : 0;
+        } else if (key === "splitSettlementMode") {
+          settings.splitSettlementMode = req.body[key] === "INSTANT" ? "INSTANT" : "ON_DELIVERY";
+        } else if (key === "easySplitEnabled") {
+          settings.easySplitEnabled = Boolean(req.body[key]);
         } else {
           settings[key] = req.body[key];
         }

@@ -18,8 +18,16 @@ const distributorSchema = new mongoose.Schema(
     isVerified: { type: Boolean, default: false },
     inviteCode: { type: String, trim: true, unique: true, sparse: true },
     businessName: { type: String, trim: true },
+    legalBusinessName: { type: String, default: "", trim: true },
+    contactName: { type: String, default: "", trim: true },
+    businessType: {
+      type: String,
+      enum: ["INDIVIDUAL", "PROPRIETORSHIP", "PARTNERSHIP", "PRIVATE_LIMITED", "LLP"],
+      default: "PROPRIETORSHIP"
+    },
     gstNumber: { type: String, trim: true, uppercase: true },
     panNumber: { type: String, trim: true, uppercase: true },
+    cinNumber: { type: String, default: "", trim: true, uppercase: true },
     address: { type: String, trim: true },
     city: { type: String, trim: true },
     district: { type: String, trim: true },
@@ -31,13 +39,29 @@ const distributorSchema = new mongoose.Schema(
     idCard: { type: String, trim: true },
     panCard: { type: String, default: "" },
     aadhaarCard: { type: String, default: "" },
+    upiId: { type: String, default: "", trim: true },
     bankAccount: {
       accountHolder: { type: String, trim: true },
       accountNumber: { type: String, trim: true },
       ifscCode: { type: String, trim: true, uppercase: true },
       bankName: { type: String, trim: true },
-      branch: { type: String, trim: true }
-    }
+      branch: { type: String, trim: true },
+      accountType: { type: String, enum: ["SAVINGS", "CURRENT"], default: "CURRENT" }
+    },
+    // Wallet & Payout Ledger
+    walletPending: { type: Number, default: 0 },
+    walletPaid: { type: Number, default: 0 },
+    // Razorpay Route / Easy Split Onboarding
+    splitPayoutEnabled: { type: Boolean, default: true },
+    razorpayAccountId: { type: String, default: "" },
+    razorpayStakeholderId: { type: String, default: "" },
+    razorpayProductId: { type: String, default: "" },
+    razorpayAccountStatus: {
+      type: String,
+      enum: ["NOT_CREATED", "PENDING", "ACTIVATED", "NEEDS_CLARIFICATION", "FAILED"],
+      default: "NOT_CREATED"
+    },
+    razorpayLastError: { type: String, default: "" }
   },
   { timestamps: true }
 );

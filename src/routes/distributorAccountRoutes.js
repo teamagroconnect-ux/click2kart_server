@@ -4,10 +4,12 @@ import { auth, requireRole } from "../middleware/auth.js";
 import Distributor from "../models/Distributor.js";
 import DistributorInventory from "../models/DistributorInventory.js";
 import DistributorStockTxn from "../models/DistributorStockTxn.js";
+import DistributorTransaction from "../models/DistributorTransaction.js";
 import Customer from "../models/Customer.js";
 import Order from "../models/Order.js";
-import { sendDistributorWelcome } from "../lib/mailer.js";
+import { sendDistributorWelcome, sendEmail, renderMail } from "../lib/mailer.js";
 import { getUnitDistributorPrice } from "../services/distributorInventory.service.js";
+import { syncDistributorRazorpayAccount } from "../services/razorpayRoute.service.js";
 
 const router = express.Router();
 
@@ -58,6 +60,170 @@ router.get("/", auth, requireRole("admin"), async (req, res) => {
   res.json(enriched);
 });
 
+// Admin: Easy Split & Payouts Overview (placed before /:id so Express doesn't match "payouts" as :id)
+router.get("/payouts/list", auth, requireRole("admin"), async (req, res) => {
+  try {
+    const [distributors, onHoldAgg] = await Promise.all([
+      Distributor.find({})
+        .select("name email phone businessName legalBusinessName businessType gstNumber panNumber upiId bankAccount walletPending walletPaid splitPayoutEnabled razorpayAccountId razorpayAccountStatus razorpayLastError isActive isVerified createdAt inviteCode")
+        .sort({ createdAt: -1 })
+        .lean(),
+      Order.aggregate([
+        {
+          $match: {
+            orderSource: "RETAILER",
+            assignedDistributor: { $ne: null },
+            "splitDetails.enabled": true,
+            "splitDetails.status": "ON_HOLD",
+            status: { $nin: ["CANCELLED", "RETURNED"] }
+          }
+        },
+        {
+          $group: {
+            _id: "$assignedDistributor",
+            onHoldAmount: { $sum: "$splitDetails.distributorAmount" },
+            onHoldCount: { $sum: 1 }
+          }
+        }
+      ])
+    ]);
+
+    const holdMap = new Map(onHoldAgg.map((x) => [String(x._id), x]));
+    const items = distributors.map((d) => {
+      const h = holdMap.get(String(d._id)) || { onHoldAmount: 0, onHoldCount: 0 };
+      return {
+        ...d,
+        walletPending: Number(d.walletPending || 0),
+        walletPaid: Number(d.walletPaid || 0),
+        onHoldAmount: Number((h.onHoldAmount || 0).toFixed(2)),
+        onHoldCount: Number(h.onHoldCount || 0)
+      };
+    });
+
+    res.json(items);
+  } catch (err) {
+    console.error("GET /distributor-accounts/payouts/list failed:", err);
+    res.status(500).json({ error: "payouts_fetch_failed" });
+  }
+});
+
+// Admin: All Distributor Wallet & Split Transactions
+router.get("/payouts/transactions", auth, requireRole("admin"), async (req, res) => {
+  try {
+    const txs = await DistributorTransaction.find({})
+      .populate("distributor", "name businessName email phone inviteCode")
+      .populate("order", "totalEstimate status paymentMethod splitDetails")
+      .sort({ createdAt: -1 })
+      .limit(200)
+      .lean();
+    res.json(txs);
+  } catch (err) {
+    console.error("GET /distributor-accounts/payouts/transactions failed:", err);
+    res.status(500).json({ error: "transactions_fetch_failed" });
+  }
+});
+
+// Admin: Process Manual Payout to Distributor
+router.post("/payouts/pay", auth, requireRole("admin"), async (req, res) => {
+  const { distributorId, amount, referenceId, note } = req.body || {};
+  if (!mongoose.isValidObjectId(distributorId)) return res.status(400).json({ error: "invalid_distributor_id" });
+
+  const payoutAmount = Number(amount);
+  if (!Number.isFinite(payoutAmount) || payoutAmount <= 0) {
+    return res.status(400).json({ error: "invalid_amount", message: "Payout amount must be greater than zero." });
+  }
+
+  try {
+    const distributor = await Distributor.findById(distributorId);
+    if (!distributor) return res.status(404).json({ error: "distributor_not_found" });
+
+    distributor.walletPending = Math.max(0, Number(distributor.walletPending || 0) - payoutAmount);
+    distributor.walletPaid = Number(distributor.walletPaid || 0) + payoutAmount;
+    await distributor.save();
+
+    const tx = await DistributorTransaction.create({
+      distributor: distributor._id,
+      type: "PAYOUT",
+      amount: payoutAmount,
+      referenceId: referenceId ? String(referenceId).trim() : "",
+      note: note ? String(note).trim() : "Manual payout from Admin"
+    });
+
+    if (distributor.email) {
+      try {
+        const html = renderMail({
+          heading: "Distributor Payout Processed",
+          subheading: `A payout of ₹${payoutAmount.toLocaleString("en-IN")} has been processed to your settlement account.`,
+          highlight: `Amount Settled: ₹${payoutAmount.toLocaleString("en-IN")}`,
+          blocks: [
+            ...(referenceId ? [{ label: "UTR / Reference ID", value: referenceId }] : []),
+            { label: "Remaining Pending Wallet", value: `₹${Number(distributor.walletPending).toLocaleString("en-IN")}` },
+            { label: "Total Lifetime Settled", value: `₹${Number(distributor.walletPaid).toLocaleString("en-IN")}` },
+            ...(note ? [{ label: "Note", value: note }] : [])
+          ]
+        });
+        await sendEmail({
+          to: distributor.email,
+          subject: `Payout Settled (₹${payoutAmount.toLocaleString("en-IN")}) - ${process.env.COMPANY_NAME || "Click2Kart"}`,
+          html
+        });
+      } catch (mailErr) {
+        console.warn("Distributor payout email failed:", mailErr?.message || mailErr);
+      }
+    }
+
+    res.json({ success: true, transaction: tx, distributor });
+  } catch (err) {
+    console.error("POST /distributor-accounts/payouts/pay failed:", err);
+    res.status(500).json({ error: "payout_failed", message: err.message });
+  }
+});
+
+// Admin: Deduct / Adjust Distributor Wallet
+router.post("/payouts/deduct", auth, requireRole("admin"), async (req, res) => {
+  const { distributorId, amount, note, proofImage } = req.body || {};
+  if (!mongoose.isValidObjectId(distributorId)) return res.status(400).json({ error: "invalid_distributor_id" });
+
+  const deductAmount = Number(amount);
+  if (!Number.isFinite(deductAmount) || deductAmount <= 0) {
+    return res.status(400).json({ error: "invalid_amount", message: "Deduction amount must be greater than zero." });
+  }
+
+  try {
+    const distributor = await Distributor.findById(distributorId);
+    if (!distributor) return res.status(404).json({ error: "distributor_not_found" });
+
+    distributor.walletPending = Number(distributor.walletPending || 0) - deductAmount;
+    await distributor.save();
+
+    const tx = await DistributorTransaction.create({
+      distributor: distributor._id,
+      type: "DEDUCTION",
+      amount: deductAmount,
+      note: note ? String(note).trim() : "Wallet adjustment by Admin",
+      proofImage: proofImage || ""
+    });
+
+    res.json({ success: true, transaction: tx, distributor });
+  } catch (err) {
+    console.error("POST /distributor-accounts/payouts/deduct failed:", err);
+    res.status(500).json({ error: "deduction_failed", message: err.message });
+  }
+});
+
+// Admin: Sync / Onboard Distributor Razorpay Route Linked Account
+router.post("/:id/razorpay-sync", auth, requireRole("admin"), async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: "invalid_id" });
+  try {
+    const rzpRes = await syncDistributorRazorpayAccount(req.params.id);
+    const updated = await Distributor.findById(req.params.id).select("-password -otp -otpExpiry").lean();
+    res.json({ success: Boolean(rzpRes.success), razorpay: rzpRes, distributor: updated });
+  } catch (err) {
+    console.error("POST /distributor-accounts/:id/razorpay-sync failed:", err);
+    res.status(500).json({ error: err.message || "razorpay_sync_failed" });
+  }
+});
+
 // Admin: get single distributor details with read-only inventory, purchase orders, routed orders, and linked retailers
 router.get("/:id", auth, requireRole("admin"), async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: "invalid_id" });
@@ -65,7 +231,7 @@ router.get("/:id", auth, requireRole("admin"), async (req, res) => {
   const distributor = await Distributor.findById(req.params.id).select("-password -otp -otpExpiry").lean();
   if (!distributor) return res.status(404).json({ error: "not_found" });
 
-  const [linkedRetailers, inventoryDocs, stockTxns, purchaseOrders, routedOrders] = await Promise.all([
+  const [linkedRetailers, inventoryDocs, stockTxns, purchaseOrders, routedOrders, walletTransactions] = await Promise.all([
     Customer.find({
       $or: [
         { distributorId: distributor._id },
@@ -89,6 +255,11 @@ router.get("/:id", auth, requireRole("admin"), async (req, res) => {
       .lean(),
     Order.find({ assignedDistributor: distributor._id, orderSource: "RETAILER" })
       .sort({ createdAt: -1 })
+      .lean(),
+    DistributorTransaction.find({ distributor: distributor._id })
+      .populate("order", "totalEstimate status paymentMethod splitDetails")
+      .sort({ createdAt: -1 })
+      .limit(50)
       .lean()
   ]);
 
@@ -118,16 +289,21 @@ router.get("/:id", auth, requireRole("admin"), async (req, res) => {
   const totalPurchased = purchaseOrders
     .filter((o) => o.status !== "CANCELLED")
     .reduce((sum, o) => sum + Number(o.totalEstimate || 0), 0);
+  const onHoldAmount = routedOrders
+    .filter((o) => o.splitDetails?.enabled && o.splitDetails?.status === "ON_HOLD" && !["CANCELLED", "RETURNED"].includes(o.status))
+    .reduce((sum, o) => sum + Number(o.splitDetails?.distributorAmount || 0), 0);
 
   res.json({
     ...distributor,
     totalSales,
     totalMargin,
     totalPurchased,
+    onHoldAmount: Number(onHoldAmount.toFixed(2)),
     inventory,
     stockTxns,
     purchaseOrders,
     routedOrders,
+    walletTransactions,
     referredBusinesses: linkedRetailers
   });
 });
@@ -186,6 +362,13 @@ router.put("/:id", auth, requireRole("admin"), async (req, res) => {
   if (req.body?.isActive != null) payload.isActive = !!req.body.isActive;
   if (req.body?.isVerified != null) payload.isVerified = !!req.body.isVerified;
   if (req.body?.businessName != null) payload.businessName = String(req.body.businessName).trim();
+  if (req.body?.legalBusinessName != null) payload.legalBusinessName = String(req.body.legalBusinessName).trim();
+  if (req.body?.contactName != null) payload.contactName = String(req.body.contactName).trim();
+  if (req.body?.businessType != null) payload.businessType = req.body.businessType;
+  if (req.body?.gstNumber != null) payload.gstNumber = String(req.body.gstNumber).trim().toUpperCase();
+  if (req.body?.panNumber != null) payload.panNumber = String(req.body.panNumber).trim().toUpperCase();
+  if (req.body?.upiId != null) payload.upiId = String(req.body.upiId).trim();
+  if (req.body?.splitPayoutEnabled != null) payload.splitPayoutEnabled = Boolean(req.body.splitPayoutEnabled);
   if (req.body?.address != null) payload.address = String(req.body.address).trim();
   if (req.body?.city != null) payload.city = String(req.body.city).trim();
   if (req.body?.district != null) payload.district = String(req.body.district).trim();

@@ -5,6 +5,7 @@ import { auth, requireRole } from "../middleware/auth.js";
 import Distributor from "../models/Distributor.js";
 import DistributorInventory from "../models/DistributorInventory.js";
 import DistributorStockTxn from "../models/DistributorStockTxn.js";
+import DistributorTransaction from "../models/DistributorTransaction.js";
 import Customer from "../models/Customer.js";
 import Product from "../models/Product.js";
 import Order from "../models/Order.js";
@@ -16,6 +17,7 @@ import { createBillFromData } from "../lib/billing.js";
 import { deductInventoryForOrder } from "../services/inventory.service.js";
 import { tryCreateDelhiveryShipment } from "../services/delhivery.service.js";
 import { getUnitDistributorPrice } from "../services/distributorInventory.service.js";
+import { syncDistributorRazorpayAccount } from "../services/razorpayRoute.service.js";
 import { notifyAdmin } from "../lib/socket.js";
 import { sendEmail, renderMail } from "../lib/mailer.js";
 
@@ -84,6 +86,9 @@ router.get("/me", auth, requireRole("distributor"), async (req, res) => {
     .reduce((s, o) => s + Number(o.totalEstimate || 0), 0);
 
   const pendingPackCount = routedOrders.filter((o) => ["CONFIRMED", "PROCESSING"].includes(o.status)).length;
+  const walletOnHold = routedOrders
+    .filter((o) => o.splitDetails?.enabled && o.splitDetails?.status === "ON_HOLD" && !["CANCELLED", "RETURNED"].includes(o.status))
+    .reduce((s, o) => s + Number(o.splitDetails?.distributorAmount || 0), 0);
 
   res.json({
     ...distributor,
@@ -92,6 +97,9 @@ router.get("/me", auth, requireRole("distributor"), async (req, res) => {
     totalSales,
     totalMargin,
     totalPurchasedAmount,
+    walletPending: Math.max(0, Number(distributor.walletPending || 0)),
+    walletPaid: Number(distributor.walletPaid || 0),
+    walletOnHold: Number(walletOnHold.toFixed(2)),
     routedOrdersCount: routedOrders.length,
     pendingPackCount,
     purchaseOrdersCount: purchaseOrders.length,
@@ -101,7 +109,7 @@ router.get("/me", auth, requireRole("distributor"), async (req, res) => {
   });
 });
 
-// Distributor: Update own profile
+// Distributor: Update own profile (supports Razorpay Route KYC/Bank auto-sync)
 router.put("/profile", auth, requireRole("distributor"), async (req, res) => {
   const distributor = await Distributor.findById(req.user.id);
   if (!distributor) return res.status(404).json({ error: "not_found" });
@@ -109,30 +117,127 @@ router.put("/profile", auth, requireRole("distributor"), async (req, res) => {
   const {
     name, phone, whatsappNumber, bloodGroup, address, city, district, state,
     pincode, bankAccount, profilePicture, dob, panCard, aadhaarCard,
-    businessName, gstNumber, panNumber
+    businessName, legalBusinessName, contactName, businessType, cinNumber,
+    gstNumber, panNumber, upiId, splitPayoutEnabled, autoSyncRazorpay
   } = req.body || {};
 
-  const update = {};
-  if (name != null) update.name = String(name).trim();
-  if (phone != null) update.phone = String(phone).trim();
-  if (whatsappNumber != null) update.whatsappNumber = String(whatsappNumber).trim();
-  if (bloodGroup != null) update.bloodGroup = String(bloodGroup).trim().toUpperCase();
-  if (address != null) update.address = String(address).trim();
-  if (city != null) update.city = String(city).trim();
-  if (district != null) update.district = String(district).trim();
-  if (state != null) update.state = String(state).trim();
-  if (pincode != null) update.pincode = String(pincode).trim();
-  if (bankAccount != null) update.bankAccount = bankAccount;
-  if (profilePicture != null) update.profilePicture = String(profilePicture).trim();
-  if (dob != null) update.dob = new Date(dob);
-  if (panCard != null) update.panCard = String(panCard).trim();
-  if (aadhaarCard != null) update.aadhaarCard = String(aadhaarCard).trim();
-  if (businessName != null) update.businessName = String(businessName).trim();
-  if (gstNumber != null) update.gstNumber = String(gstNumber).trim().toUpperCase();
-  if (panNumber != null) update.panNumber = String(panNumber).trim().toUpperCase();
+  if (name != null) distributor.name = String(name).trim();
+  if (phone != null) distributor.phone = String(phone).trim();
+  if (whatsappNumber != null) distributor.whatsappNumber = String(whatsappNumber).trim();
+  if (bloodGroup != null) distributor.bloodGroup = String(bloodGroup).trim().toUpperCase();
+  if (address != null) distributor.address = String(address).trim();
+  if (city != null) distributor.city = String(city).trim();
+  if (district != null) distributor.district = String(district).trim();
+  if (state != null) distributor.state = String(state).trim();
+  if (pincode != null) distributor.pincode = String(pincode).trim();
+  if (bankAccount != null && typeof bankAccount === "object") {
+    distributor.bankAccount = {
+      ...(distributor.bankAccount?.toObject?.() || distributor.bankAccount || {}),
+      accountHolder: bankAccount.accountHolder != null ? String(bankAccount.accountHolder).trim() : (distributor.bankAccount?.accountHolder || ""),
+      accountNumber: bankAccount.accountNumber != null ? String(bankAccount.accountNumber).trim() : (distributor.bankAccount?.accountNumber || ""),
+      ifscCode: bankAccount.ifscCode != null ? String(bankAccount.ifscCode).trim().toUpperCase() : (distributor.bankAccount?.ifscCode || ""),
+      bankName: bankAccount.bankName != null ? String(bankAccount.bankName).trim() : (distributor.bankAccount?.bankName || ""),
+      branch: bankAccount.branch != null ? String(bankAccount.branch).trim() : (distributor.bankAccount?.branch || ""),
+      accountType: bankAccount.accountType === "SAVINGS" ? "SAVINGS" : "CURRENT"
+    };
+  }
+  if (profilePicture != null) distributor.profilePicture = String(profilePicture).trim();
+  if (dob != null) distributor.dob = new Date(dob);
+  if (panCard != null) distributor.panCard = String(panCard).trim();
+  if (aadhaarCard != null) distributor.aadhaarCard = String(aadhaarCard).trim();
+  if (businessName != null) distributor.businessName = String(businessName).trim();
+  if (legalBusinessName != null) distributor.legalBusinessName = String(legalBusinessName).trim();
+  if (contactName != null) distributor.contactName = String(contactName).trim();
+  if (businessType != null && ["INDIVIDUAL", "PROPRIETORSHIP", "PARTNERSHIP", "PRIVATE_LIMITED", "LLP"].includes(businessType)) {
+    distributor.businessType = businessType;
+  }
+  if (cinNumber != null) distributor.cinNumber = String(cinNumber).trim().toUpperCase();
+  if (gstNumber != null) distributor.gstNumber = String(gstNumber).trim().toUpperCase();
+  if (panNumber != null) distributor.panNumber = String(panNumber).trim().toUpperCase();
+  if (upiId != null) distributor.upiId = String(upiId).trim();
+  if (splitPayoutEnabled != null) distributor.splitPayoutEnabled = Boolean(splitPayoutEnabled);
 
-  const updated = await Distributor.findByIdAndUpdate(req.user.id, update, { new: true }).select("-password -otp -otpExpiry");
-  res.json(updated);
+  await distributor.save();
+
+  let gatewaySync = null;
+  if (autoSyncRazorpay) {
+    try {
+      const rzpRes = await syncDistributorRazorpayAccount(distributor);
+      gatewaySync = { razorpay: rzpRes };
+    } catch (e) {
+      gatewaySync = { razorpay: { success: false, error: e.message } };
+    }
+  }
+
+  const fresh = await Distributor.findById(req.user.id).select("-password -otp -otpExpiry").lean();
+  res.json({ ...fresh, ...(gatewaySync ? { gatewaySync } : {}) });
+});
+
+// Distributor: Verify & Sync Razorpay Route Linked Account
+router.post("/razorpay/sync", auth, requireRole("distributor"), async (req, res) => {
+  try {
+    const distributor = await Distributor.findById(req.user.id);
+    if (!distributor) return res.status(404).json({ error: "not_found" });
+
+    const rzpRes = await syncDistributorRazorpayAccount(distributor);
+    const updated = await Distributor.findById(req.user.id).select("-password -otp -otpExpiry").lean();
+    res.json({
+      success: Boolean(rzpRes.success),
+      razorpay: rzpRes,
+      distributor: updated
+    });
+  } catch (err) {
+    console.error("POST /distributor/razorpay/sync failed:", err);
+    res.status(500).json({ error: err.message || "razorpay_sync_failed" });
+  }
+});
+
+// Distributor: Wallet, Easy Split Escrow & Settlement Transactions
+router.get("/wallet", auth, requireRole("distributor"), async (req, res) => {
+  try {
+    const [distributor, transactions, onHoldOrders, settings] = await Promise.all([
+      Distributor.findById(req.user.id)
+        .select("name businessName email phone walletPending walletPaid bankAccount upiId panNumber gstNumber businessType legalBusinessName splitPayoutEnabled razorpayAccountId razorpayAccountStatus razorpayLastError")
+        .lean(),
+      DistributorTransaction.find({ distributor: req.user.id })
+        .populate("order", "totalEstimate status paymentMethod splitDetails createdAt")
+        .sort({ createdAt: -1 })
+        .limit(100)
+        .lean(),
+      Order.find({
+        assignedDistributor: req.user.id,
+        orderSource: "RETAILER",
+        "splitDetails.enabled": true,
+        "splitDetails.status": "ON_HOLD",
+        status: { $nin: ["CANCELLED", "RETURNED"] }
+      })
+        .select("_id totalEstimate splitDetails status createdAt customer")
+        .sort({ createdAt: -1 })
+        .lean(),
+      Settings.getDefaultSettings()
+    ]);
+
+    if (!distributor) return res.status(404).json({ error: "not_found" });
+
+    const onHoldAmount = onHoldOrders.reduce((s, o) => s + Number(o.splitDetails?.distributorAmount || 0), 0);
+
+    res.json({
+      walletPending: Math.max(0, Number(distributor.walletPending || 0)),
+      walletPaid: Number(distributor.walletPaid || 0),
+      onHoldAmount: Number(onHoldAmount.toFixed(2)),
+      onHoldOrders,
+      distributor,
+      transactions,
+      easySplitPolicy: {
+        easySplitEnabled: Boolean(settings?.easySplitEnabled),
+        splitSettlementMode: settings?.splitSettlementMode || "ON_DELIVERY",
+        distributorPlatformFeePercent: Number(settings?.distributorPlatformFeePercent || 0)
+      }
+    });
+  } catch (err) {
+    console.error("GET /distributor/wallet failed:", err);
+    res.status(500).json({ error: "wallet_fetch_failed" });
+  }
 });
 
 // Distributor: Change password

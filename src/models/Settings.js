@@ -31,6 +31,10 @@ const settingsSchema = new mongoose.Schema(
     supportEmail: { type: String, default: "" },
     returnPolicy: { type: String, default: "" },
     privacyPolicy: { type: String, default: "" },
+    // Razorpay Route / Easy Split configuration for Distributors
+    easySplitEnabled: { type: Boolean, default: false },
+    splitSettlementMode: { type: String, enum: ["ON_DELIVERY", "INSTANT"], default: "ON_DELIVERY" },
+    distributorPlatformFeePercent: { type: Number, default: 0, min: 0, max: 100 },
     // Bank & QR Payment configuration
     bankDetails: {
       enabled: { type: Boolean, default: false },

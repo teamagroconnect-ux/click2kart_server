@@ -38,6 +38,15 @@ export async function confirmOrderPayment({ razorpayOrderId, orderId, paymentId,
 
     await order.save();
 
+    if (order.splitDetails?.enabled && order.razorpayPaymentId) {
+      try {
+        const { attachTransferIdFromPayment } = await import("./razorpayRoute.service.js");
+        await attachTransferIdFromPayment(order);
+      } catch (err) {
+        console.warn("[confirmOrderPayment] Transfer fetch warning:", err?.message || err);
+      }
+    }
+
     // 1. Auto Billing for full online payments
     if (order.paymentMethod === "RAZORPAY") {
       try {

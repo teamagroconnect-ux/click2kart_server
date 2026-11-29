@@ -91,6 +91,14 @@ export const syncActiveDelhiveryOrders = async () => {
             console.error("[DelhiverySync] Failed to credit distributor inventory:", distErr);
           }
         }
+        if (order.orderSource === "RETAILER" && order.fulfillmentType === "DISTRIBUTOR" && targetStatus === "DELIVERED") {
+          try {
+            const { settleDistributorOrderOnDelivery } = await import("./razorpayRoute.service.js");
+            await settleDistributorOrderOnDelivery(order);
+          } catch (distSettleErr) {
+            console.error("[DelhiverySync] Failed to settle distributor wallet/split:", distSettleErr);
+          }
+        }
         updatedCount++;
         details.push({
           orderId: order._id,
