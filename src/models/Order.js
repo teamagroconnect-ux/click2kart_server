@@ -110,10 +110,22 @@ const orderSchema = new mongoose.Schema(
     shipping_charge: { type: Number, default: 0 }
     ,
     shipping_discount: { type: Number, default: 0 },
-    partnerCommission: {
-      couponId: { type: mongoose.Schema.Types.ObjectId, ref: "Coupon" },
-      amount: { type: Number, default: 0 },
-      status: { type: String, enum: ["PENDING", "SETTLED"], default: "PENDING" }
+    orderSource: { type: String, enum: ["RETAILER", "DISTRIBUTOR"], default: "RETAILER", index: true },
+    fulfillmentType: { type: String, enum: ["ADMIN", "DISTRIBUTOR"], default: "ADMIN", index: true },
+    assignedDistributor: { type: mongoose.Schema.Types.ObjectId, ref: "Distributor", default: null, index: true },
+    distributorBuyer: {
+      id: { type: mongoose.Schema.Types.ObjectId, ref: "Distributor" },
+      name: { type: String, default: "" },
+      phone: { type: String, default: "" },
+      email: { type: String, default: "" },
+      businessName: { type: String, default: "" }
+    },
+    splitGroupId: { type: String, default: "", index: true },
+    distributorStockAdded: { type: Boolean, default: false },
+    distributorFinancials: {
+      retailerTotal: { type: Number, default: 0 },
+      distributorCostTotal: { type: Number, default: 0 },
+      distributorMargin: { type: Number, default: 0 }
     },
     userDiscount: {
       type: { type: String, enum: ["PERCENT", "FLAT"], default: "PERCENT" },

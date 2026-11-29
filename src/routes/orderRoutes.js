@@ -20,6 +20,11 @@ import { confirmOrderPayment } from "../services/orderPayment.service.js";
 import { deductCreditForOrder, reverseCreditForOrder } from "../services/credit.service.js";
 import { syncActiveDelhiveryOrders } from "../services/delhiverySync.service.js";
 import { deductInventoryForOrder, restoreInventoryForOrder } from "../services/inventory.service.js";
+import {
+  splitRetailerItemsByDistributor,
+  computeDistributorFinancials,
+  addStockToDistributorFromOrder
+} from "../services/distributorInventory.service.js";
 
 const isAdmin = (req) => {
   try {
@@ -330,7 +335,7 @@ const tryCreateDelhiveryShipment = async (order) => {
   }
 };
 
-const validateAndApplyCoupon = async (code, amount, products = []) => {
+const validateAndApplyCoupon = async (code, amount) => {
   if (!code) return { discount: 0, finalAmount: amount };
   const c = await Coupon.findOne({ code: code.toUpperCase(), isActive: true });
   if (!c) return { discount: 0, finalAmount: amount };
@@ -340,26 +345,113 @@ const validateAndApplyCoupon = async (code, amount, products = []) => {
   if (amount < (c.minAmount || 0)) return { discount: 0, finalAmount: amount };
 
   let discount = 0;
-  let commissionAmount = 0;
   if (c.type === "PERCENT") discount = (amount * c.value) / 100;
   else if (c.type === "FLAT") discount = c.value;
-  else if (c.type === "COMMISSION") {
-    // For commission type, discount is based on product-level user discounts
-    discount = products.reduce((total, p) => {
-      const productDiscount = p.userDiscount?.value || 0;
-      if (p.userDiscount?.discountType === "PERCENT") {
-        return total + ((p.price * productDiscount) / 100);
-      } else {
-        return total + productDiscount;
-      }
-    }, 0);
-    commissionAmount = discount;
-  }
-  
+  if (c.maxDiscount > 0 && discount > c.maxDiscount) discount = c.maxDiscount;
+
   if (discount > amount) discount = amount;
   discount = Number(discount.toFixed(2));
-  return { discount, finalAmount: Number((amount - discount).toFixed(2)), couponId: c._id, coupon: c, commissionAmount };
+  return { discount, finalAmount: Number((amount - discount).toFixed(2)), couponId: c._id, coupon: c };
 };
+
+async function buildRoutedOrderGroups({ cust, items, products, couponDiscount = 0 }) {
+  // Validate MOQ on all items first
+  for (const it of items) {
+    const p = products.find(x => x._id.toString() === String(it.productId));
+    if (!p) throw Object.assign(new Error("product_not_found"), { statusCode: 400 });
+    if (p.minOrderQty && Number(p.minOrderQty) > 0 && Number(it.quantity) < Number(p.minOrderQty)) {
+      throw Object.assign(new Error(`MOQ_not_met:${p.minOrderQty}`), { statusCode: 400 });
+    }
+  }
+
+  const { distributor, distributorItems, adminItems } = await splitRetailerItemsByDistributor(cust, items, products);
+
+  // Validate Admin Product stock ONLY for items routed to Admin (accounting for duplicate product lines)
+  const adminStockRequested = new Map();
+  for (const it of adminItems) {
+    const p = products.find(x => x._id.toString() === String(it.productId));
+    if (!p) throw Object.assign(new Error("product_not_found"), { statusCode: 400 });
+    const qty = Number(it.quantity || 0);
+    const key = `${p._id}_${it.variantSku || ""}`;
+    const totalReq = (adminStockRequested.get(key) || 0) + qty;
+    adminStockRequested.set(key, totalReq);
+    if (it.variantSku) {
+      const v = (p.variants || []).find(vx => vx.sku === String(it.variantSku));
+      if (!v || (v.stock || 0) < totalReq) {
+        throw Object.assign(new Error(`Insufficient stock for ${p.name}`), { statusCode: 400 });
+      }
+    } else if ((p.stock || 0) < totalReq) {
+      throw Object.assign(new Error(`Insufficient stock for ${p.name}`), { statusCode: 400 });
+    }
+  }
+
+  const rawGroups = [];
+  if (distributor && distributorItems.length > 0) {
+    rawGroups.push({
+      fulfillmentType: "DISTRIBUTOR",
+      assignedDistributor: distributor._id,
+      items: distributorItems
+    });
+  }
+  if (adminItems.length > 0) {
+    rawGroups.push({
+      fulfillmentType: "ADMIN",
+      assignedDistributor: null,
+      items: adminItems
+    });
+  }
+
+  const grandGross = rawGroups.reduce((s, g) => {
+    const t = computeTotals(products, g.items, { pricingRole: "RETAILER" });
+    g.totals = t;
+    return s + t.total;
+  }, 0);
+
+  let remainingCoupon = Number(couponDiscount || 0);
+  const splitGroupId = rawGroups.length > 1 ? new mongoose.Types.ObjectId().toString() : "";
+
+  const groups = rawGroups.map((g, idx) => {
+    const isLast = idx === rawGroups.length - 1;
+    const shareDiscount = isLast
+      ? Number(remainingCoupon.toFixed(2))
+      : Number(((grandGross > 0 ? (g.totals.total / grandGross) : 0) * couponDiscount).toFixed(2));
+    remainingCoupon = Math.max(0, remainingCoupon - shareDiscount);
+    const groupPayable = Number(Math.max(0, g.totals.total - shareDiscount).toFixed(2));
+
+    const orderItems = g.totals.items.map((it) => {
+      const p = products.find(x => x._id.toString() === it.product.toString());
+      const v = it.variantSku ? (p?.variants || []).find(vx => vx.sku === String(it.variantSku)) : null;
+      return {
+        product: it.product,
+        variantSku: it.variantSku ? String(it.variantSku) : "",
+        attributes: v ? (v.attributes instanceof Map ? Object.fromEntries(v.attributes) : v.attributes) : undefined,
+        name: it.name,
+        price: it.price,
+        gst: it.gst,
+        quantity: it.quantity,
+        lineTotal: it.lineTotal,
+        image: (v?.images?.[0]?.url || p?.images?.[0]?.url || "")
+      };
+    });
+
+    const distributorFinancials = g.fulfillmentType === "DISTRIBUTOR"
+      ? computeDistributorFinancials(products, g.totals.items, groupPayable)
+      : { retailerTotal: 0, distributorCostTotal: 0, distributorMargin: 0 };
+
+    return {
+      fulfillmentType: g.fulfillmentType,
+      assignedDistributor: g.assignedDistributor,
+      splitGroupId,
+      totals: g.totals,
+      orderItems,
+      couponDiscount: shareDiscount,
+      payable: groupPayable,
+      distributorFinancials
+    };
+  });
+
+  return { distributor, groups, splitGroupId };
+}
 
 // Create new order
 router.post("/", auth, requireRole("customer"), async (req, res) => {
@@ -369,9 +461,6 @@ router.post("/", auth, requireRole("customer"), async (req, res) => {
     paymentMethod,
     deliveryChannel: reqDeliveryChannel,
     couponCode,
-    razorpay_order_id,
-    razorpay_payment_id,
-    razorpay_signature,
     creditTerms
   } = req.body || {};
 
@@ -379,7 +468,7 @@ router.post("/", auth, requireRole("customer"), async (req, res) => {
   if (!["CASH", "RAZORPAY", "COD_20", "CREDIT"].includes(paymentMethod)) return res.status(400).json({ error: "invalid_payment_method" });
 
   const cust = await Customer.findById(req.user.id).select(
-    "name phone email isKycComplete kyc address isCreditEnabled creditLimit availableCredit usedCredit outstandingBalance deliverySettings"
+    "name phone email isKycComplete kyc address distributorId isCreditEnabled creditLimit availableCredit usedCredit outstandingBalance deliverySettings"
   );
   if (!cust) return res.status(404).json({ error: "customer_not_found" });
   if (!cust.isKycComplete || cust.kyc?.status !== "VERIFIED") {
@@ -420,35 +509,18 @@ router.post("/", auth, requireRole("customer"), async (req, res) => {
     deliveryChannel = reqDeliveryChannel === "LOCAL_DELIVERY" ? "LOCAL_DELIVERY" : "DELHIVERY";
   }
 
-  const ids = items.map((x) => x.productId);
-  const products = await Product.find({ _id: { $in: ids }, isActive: true });
-  if (products.length !== ids.length) return res.status(400).json({ error: "product_not_found" });
+  const uniqueIds = [...new Set(items.map((x) => String(x.productId)))];
+  const products = await Product.find({ _id: { $in: uniqueIds }, isActive: true });
+  if (products.length !== uniqueIds.length) return res.status(400).json({ error: "product_not_found" });
 
-  // Check stock before proceeding
-  for (const it of items) {
-    const p = products.find(x => x._id.toString() === it.productId);
-    if (!p) return res.status(400).json({ error: "product_not_found" });
-    if (p.minOrderQty && Number(p.minOrderQty) > 0 && it.quantity < Number(p.minOrderQty)) {
-      return res.status(400).json({ error: `MOQ_not_met:${p.minOrderQty}` });
-    }
-    if (it.variantSku) {
-      const v = (p.variants || []).find(v => v.sku === String(it.variantSku));
-      if (!v || (v.stock || 0) < it.quantity) {
-        return res.status(400).json({ error: `Insufficient stock for ${p.name}` });
-      }
-    } else if (p.stock < it.quantity) {
-      return res.status(400).json({ error: `Insufficient stock for ${p.name}` });
-    }
-  }
-
-  const totals = computeTotals(products, items);
+  const totals = computeTotals(products, items, { pricingRole: "RETAILER" });
   const settings = await Settings.getDefaultSettings();
   const minAmount = Number(settings.minimumOrderAmount || 5000);
   if (totals.total < minAmount) {
     return res.status(400).json({ error: "min_order_not_met", minAmount });
   }
 
-  const { discount: coupDiscount, finalAmount: payableTotal, couponId, coupon, commissionAmount } = await validateAndApplyCoupon(couponCode, totals.total, products);
+  const { discount: coupDiscount, finalAmount: payableTotal, couponId } = await validateAndApplyCoupon(couponCode, totals.total);
 
   // If paying with Credit: enforce full credit rule
   if (paymentMethod === "CREDIT") {
@@ -461,21 +533,12 @@ router.post("/", auth, requireRole("customer"), async (req, res) => {
     }
   }
 
-  const orderItems = totals.items.map((it) => {
-    const p = products.find(x => x._id.toString() === it.product.toString());
-    const v = it.variantSku ? (p?.variants || []).find(v => v.sku === String(it.variantSku)) : null;
-    return {
-      product: it.product,
-      variantSku: it.variantSku ? String(it.variantSku) : "",
-      attributes: v ? (v.attributes instanceof Map ? Object.fromEntries(v.attributes) : v.attributes) : undefined,
-      name: it.name,
-      price: it.price,
-      gst: it.gst,
-      quantity: it.quantity,
-      lineTotal: it.lineTotal,
-      image: (v?.images?.[0]?.url || p?.images?.[0]?.url || "")
-    };
-  });
+  let routed;
+  try {
+    routed = await buildRoutedOrderGroups({ cust, items, products, couponDiscount: coupDiscount });
+  } catch (routeErr) {
+    return res.status(routeErr.statusCode || 400).json({ error: routeErr.message || "stock_validation_failed" });
+  }
 
   let razorpayOrder = null;
   if (paymentMethod === "RAZORPAY" || paymentMethod === "COD_20") {
@@ -484,7 +547,7 @@ router.post("/", auth, requireRole("customer"), async (req, res) => {
         ? Math.round(payableTotal * 0.2 * 100)
         : Math.round(payableTotal * 100);
       razorpayOrder = await razorpay.orders.create({
-        amount: amountPaise, // in paise
+        amount: amountPaise,
         currency: "INR",
         receipt: `receipt_${Date.now()}`
       });
@@ -494,156 +557,150 @@ router.post("/", auth, requireRole("customer"), async (req, res) => {
     }
   }
 
-  let orderStatus = paymentMethod === "CASH" ? "PENDING_CASH_APPROVAL" : "PENDING_PAYMENT";
-  let paymentStatus = "PENDING";
-  let creditTxnId = undefined;
-  const newOrderId = new mongoose.Types.ObjectId();
+  const createdOrders = [];
+  for (const grp of routed.groups) {
+    const newOrderId = new mongoose.Types.ObjectId();
+    let orderStatus = paymentMethod === "CASH" ? "PENDING_CASH_APPROVAL" : "PENDING_PAYMENT";
+    let paymentStatus = "PENDING";
+    let creditTxnId = undefined;
 
-  if (paymentMethod === "CREDIT") {
-    try {
-      // Atomically reserve/deduct credit
-      const { ledger } = await deductCreditForOrder({
-        customerId: cust._id,
-        orderId: newOrderId,
-        orderTotal: payableTotal,
-        customerName: cust.name
-      });
-      creditTxnId = ledger._id;
-      orderStatus = "CONFIRMED";
-      paymentStatus = "PAID";
-    } catch (err) {
-      console.error("Credit deduction failed:", err);
-      return res.status(400).json({ error: "credit_deduction_failed", message: err.message });
+    if (paymentMethod === "CREDIT") {
+      try {
+        const { ledger } = await deductCreditForOrder({
+          customerId: cust._id,
+          orderId: newOrderId,
+          orderTotal: grp.payable,
+          customerName: cust.name
+        });
+        creditTxnId = ledger._id;
+        orderStatus = "CONFIRMED";
+        paymentStatus = "PAID";
+      } catch (err) {
+        console.error("Credit deduction failed:", err);
+        return res.status(400).json({ error: "credit_deduction_failed", message: err.message });
+      }
     }
+
+    const doc = await Order.create({
+      _id: newOrderId,
+      orderSource: "RETAILER",
+      fulfillmentType: grp.fulfillmentType,
+      assignedDistributor: grp.assignedDistributor,
+      splitGroupId: grp.splitGroupId,
+      distributorFinancials: grp.distributorFinancials,
+      customer: { id: cust._id, name: cust.name, phone: cust.phone, email: cust.email || "" },
+      shippingAddress: {
+        line1: cust.kyc?.addressLine1 || cust.address || "",
+        line2: cust.kyc?.addressLine2 || "",
+        city: cust.kyc?.city || "",
+        state: cust.kyc?.state || "",
+        pincode: cust.kyc?.pincode || ""
+      },
+      pickupAddress: {
+        line1: settings.pickupLine1 || "",
+        line2: settings.pickupLine2 || "",
+        city: settings.pickupCity || "",
+        state: settings.pickupState || "",
+        pincode: settings.pickupPincode || "",
+        country: settings.pickupCountry || "India"
+      },
+      pickupLocationName: settings.pickupName || process.env.DELHIVERY_PICKUP_LOCATION || "",
+      sellerGst: settings.companyGst || "",
+      items: grp.orderItems,
+      totalEstimate: grp.payable,
+      couponCode: couponCode?.toUpperCase() || "",
+      couponDiscount: grp.couponDiscount,
+      status: orderStatus,
+      paymentMethod,
+      paymentStatus,
+      deliveryChannel,
+      localDelivery: deliveryChannel === "LOCAL_DELIVERY" ? { status: "PENDING" } : undefined,
+      creditTxnId,
+      creditAmountUsed: paymentMethod === "CREDIT" ? grp.payable : 0,
+      creditTerms: (paymentMethod === "CREDIT" || creditTxnId) ? (creditTerms || {
+        tenureDays: 30,
+        autoPaySchedule: "WEEKLY",
+        weeklyDebitDay: "MONDAY",
+        installmentCount: 4,
+        installmentAmount: Math.ceil(grp.payable / 4)
+      }) : undefined,
+      razorpayOrderId: razorpayOrder?.id,
+      notes: notes || "",
+      codAdvancePercent: paymentMethod === "COD_20" ? 20 : 0,
+      codDueAmount: paymentMethod === "COD_20" ? Number((grp.payable * 0.8).toFixed(2)) : 0,
+      userDiscount: { discountType: "PERCENT", value: 0, amount: grp.couponDiscount }
+    });
+
+    try {
+      await deductInventoryForOrder(doc, { id: cust._id, role: "customer" });
+    } catch (stockErr) {
+      console.error("Failed to deduct inventory for order:", stockErr);
+    }
+
+    if (paymentMethod === "CREDIT") {
+      try {
+        await createBillFromData({
+          customerData: { phone: doc.customer.phone, name: doc.customer.name, email: doc.customer.email },
+          items: doc.items.map(it => ({
+            product: it.product,
+            variantSku: it.variantSku ? String(it.variantSku) : undefined,
+            quantity: it.quantity
+          })),
+          paymentType: "CREDIT",
+          existingOrderId: doc._id
+        });
+      } catch (err) {
+        console.error("Auto-billing failed for credit order:", err);
+      }
+
+      if (deliveryChannel === "DELHIVERY") {
+        try {
+          await tryCreateDelhiveryShipment(doc);
+        } catch (err) {
+          console.error("Auto Delhivery shipment failed for credit order:", err);
+        }
+      }
+
+      try {
+        await sendRetailerOrderEmail({ order: doc, customer: cust });
+      } catch {}
+    } else if (paymentMethod === "CASH") {
+      notifyAdmin("new_offline_order", doc);
+      try {
+        const to = cust.email || process.env.MAIL_TO || process.env.COMPANY_EMAIL || process.env.MAIL_FROM;
+        const html = renderMail({
+          heading: "Order Received",
+          subheading: "Thanks for your order. We’ve started processing it.",
+          highlight: `Order ID: ${doc._id}`,
+          blocks: [
+            { label: "Total", value: `₹${Number(grp.payable).toLocaleString("en-IN")}` },
+            { label: "Payment Method", value: doc.paymentMethod },
+            { label: "Fulfillment", value: doc.fulfillmentType === "DISTRIBUTOR" ? "Distributor Inventory" : "Direct Admin" },
+            { label: "Status", value: orderStatus }
+          ],
+          items: doc.items.map(it => ({
+            name: it.name,
+            quantity: it.quantity,
+            price: it.price,
+            lineTotal: it.lineTotal
+          })),
+          totals: { subtotal: grp.totals.subtotal, gstTotal: grp.totals.gstTotal, total: grp.payable }
+        });
+        if (to) await sendEmail({ to, subject: `Order placed - ${process.env.COMPANY_NAME || "Click2Kart"}`, html });
+      } catch {}
+    }
+
+    createdOrders.push(doc);
   }
-
-  // Calculate user discount and partner commission
-  let userDiscountData = {
-    discountType: "PERCENT",
-    value: 0,
-    amount: coupDiscount
-  };
-  
-  let partnerCommissionData = {
-    couponId: couponId,
-    amount: commissionAmount || 0,
-    status: "PENDING"
-  };
-
-  const doc = await Order.create({
-    _id: newOrderId,
-    customer: { id: cust._id, name: cust.name, phone: cust.phone, email: cust.email || "" },
-    shippingAddress: {
-      line1: cust.kyc?.addressLine1 || cust.address || "",
-      line2: cust.kyc?.addressLine2 || "",
-      city: cust.kyc?.city || "",
-      state: cust.kyc?.state || "",
-      pincode: cust.kyc?.pincode || ""
-    },
-    pickupAddress: {
-      line1: settings.pickupLine1 || "",
-      line2: settings.pickupLine2 || "",
-      city: settings.pickupCity || "",
-      state: settings.pickupState || "",
-      pincode: settings.pickupPincode || "",
-      country: settings.pickupCountry || "India"
-    },
-    pickupLocationName: settings.pickupName || process.env.DELHIVERY_PICKUP_LOCATION || "",
-    sellerGst: settings.companyGst || "",
-    items: orderItems,
-    totalEstimate: payableTotal,
-    couponCode: couponCode?.toUpperCase() || "",
-    couponDiscount: coupDiscount,
-    status: orderStatus,
-    paymentMethod,
-    paymentStatus,
-    deliveryChannel,
-    localDelivery: deliveryChannel === "LOCAL_DELIVERY" ? { status: "PENDING" } : undefined,
-    creditTxnId,
-    creditAmountUsed: paymentMethod === "CREDIT" ? payableTotal : 0,
-    creditTerms: (paymentMethod === "CREDIT" || creditTxnId) ? (creditTerms || {
-      tenureDays: 30,
-      autoPaySchedule: "WEEKLY",
-      weeklyDebitDay: "MONDAY",
-      installmentCount: 4,
-      installmentAmount: Math.ceil(payableTotal / 4)
-    }) : undefined,
-    razorpayOrderId: razorpayOrder?.id,
-    notes: notes || "",
-    codAdvancePercent: paymentMethod === "COD_20" ? 20 : 0,
-    codDueAmount: paymentMethod === "COD_20" ? Number((payableTotal * 0.8).toFixed(2)) : 0,
-    userDiscount: userDiscountData,
-    partnerCommission: partnerCommissionData
-  });
 
   if (couponId) {
     await Coupon.findByIdAndUpdate(couponId, { $inc: { usedCount: 1 } });
   }
 
-  // --- INVENTORY DEDUCTION WITH LOGGING ---
-  try {
-    await deductInventoryForOrder(doc, { id: cust._id, role: "customer" });
-  } catch (stockErr) {
-    console.error("Failed to deduct inventory for order:", stockErr);
-  }
-  // ----------------------------------------
-
-  if (paymentMethod === "CREDIT") {
-    // Generate bill for credit order
-    try {
-      await createBillFromData({
-        customerData: { phone: doc.customer.phone, name: doc.customer.name, email: doc.customer.email },
-        items: doc.items.map(it => ({
-          product: it.product,
-          variantSku: it.variantSku ? String(it.variantSku) : undefined,
-          quantity: it.quantity
-        })),
-        paymentType: "CREDIT",
-        existingOrderId: doc._id
-      });
-    } catch (err) {
-      console.error("Auto-billing failed for credit order:", err);
-    }
-
-    // Auto-create shipment ONLY IF deliveryChannel is DELHIVERY
-    if (deliveryChannel === "DELHIVERY") {
-      try {
-        await tryCreateDelhiveryShipment(doc);
-      } catch (err) {
-        console.error("Auto Delhivery shipment failed for credit order:", err);
-      }
-    }
-
-    try {
-      await sendRetailerOrderEmail({ order: doc, customer: cust });
-    } catch {}
-  } else if (paymentMethod === "CASH") {
-    notifyAdmin("new_offline_order", doc);
-    try {
-      const to = cust.email || process.env.MAIL_TO || process.env.COMPANY_EMAIL || process.env.MAIL_FROM;
-      const html = renderMail({
-        heading: "Order Received",
-        subheading: "Thanks for your order. We’ve started processing it.",
-        highlight: `Order ID: ${doc._id}`,
-        blocks: [
-          { label: "Total", value: `₹${Number(totals.total).toLocaleString("en-IN")}` },
-          { label: "Payment Method", value: doc.paymentMethod },
-          { label: "Status", value: orderStatus }
-        ],
-        items: doc.items.map(it => ({
-          name: it.name,
-          quantity: it.quantity,
-          price: it.price,
-          lineTotal: it.lineTotal
-        })),
-        totals: { subtotal: totals.subtotal, gstTotal: totals.gstTotal, total: totals.total }
-      });
-      if (to) await sendEmail({ to, subject: `Order placed - ${process.env.COMPANY_NAME || "Click2Kart"}`, html });
-    } catch {}
-  }
-
   res.status(201).json({
-    order: doc,
+    order: createdOrders[0],
+    orders: createdOrders,
+    split: createdOrders.length > 1,
     razorpayOrderId: razorpayOrder?.id
   });
 });
@@ -672,7 +729,7 @@ router.post("/prepare-payment", auth, requireRole("customer"), async (req, res) 
     const uniqueIds = [...new Set(items.map((x) => x.productId))];
     const products = await Product.find({ _id: { $in: uniqueIds }, isActive: true });
     if (products.length !== uniqueIds.length) return res.status(400).json({ error: "product_not_found" });
-    const totals = computeTotals(products, items);
+    const totals = computeTotals(products, items, { pricingRole: "RETAILER" });
     const settings = await Settings.getDefaultSettings();
     const minAmount = Number(settings.minimumOrderAmount || 5000);
     if (totals.total < minAmount) return res.status(400).json({ error: "min_order_not_met", minAmount });
@@ -706,13 +763,12 @@ router.post("/prepare-payment", auth, requireRole("customer"), async (req, res) 
   }
 });
 
-// Create Order after payment verification (new flow)
+// Create Order after payment verification (new flow, supports auto-split Distributor vs Admin)
 router.post("/create-after-verify", auth, requireRole("customer"), async (req, res) => {
-  const { razorpay_order_id, razorpay_payment_id, razorpay_signature, items, paymentMethod, notes, couponCode, applyCredit } = req.body || {};
+  const { razorpay_order_id, razorpay_payment_id, razorpay_signature, items, paymentMethod, deliveryChannel: reqDeliveryChannel, notes, couponCode, applyCredit, creditTerms } = req.body || {};
   if (!["RAZORPAY", "COD_20"].includes(paymentMethod)) return res.status(400).json({ error: "invalid_payment_method" });
   if (!Array.isArray(items) || items.length === 0) return res.status(400).json({ error: "no_items" });
   
-  // Prevent duplicate order creation for the same payment
   const exists = await Order.findOne({ razorpayPaymentId: razorpay_payment_id });
   if (exists) return res.status(400).json({ error: "order_already_created" });
 
@@ -720,19 +776,26 @@ router.post("/create-after-verify", auth, requireRole("customer"), async (req, r
   const expectedSignature = crypto.createHmac("sha256", process.env.RAZORPAY_KEY_SECRET).update(body.toString()).digest("hex");
   if (expectedSignature !== razorpay_signature) return res.status(400).json({ error: "invalid_signature" });
 
-  // If order was already pre-created, idempotently confirm it
-  const preExisting = await Order.findOne({ razorpayOrderId: razorpay_order_id });
-  if (preExisting) {
+  const preExisting = await Order.find({ razorpayOrderId: razorpay_order_id });
+  if (preExisting && preExisting.length > 0) {
     await confirmOrderPayment({
       razorpayOrderId: razorpay_order_id,
       paymentId: razorpay_payment_id,
       paymentSignature: razorpay_signature,
       source: "FRONTEND_VERIFY"
     });
-    return res.json({ success: true, orderId: preExisting._id });
+    return res.json({
+      success: true,
+      orderId: preExisting[0]._id,
+      order: preExisting[0],
+      orders: preExisting,
+      split: preExisting.length > 1
+    });
   }
 
-  const cust = await Customer.findById(req.user.id).select("name phone email isKycComplete kyc address isCreditEnabled availableCredit creditLimit usedCredit outstandingBalance");
+  const cust = await Customer.findById(req.user.id).select(
+    "name phone email isKycComplete kyc address distributorId deliverySettings isCreditEnabled availableCredit creditLimit usedCredit outstandingBalance"
+  );
   if (!cust) return res.status(404).json({ error: "customer_not_found" });
   if (!cust.isKycComplete || cust.kyc?.status !== "VERIFIED") {
     return res.status(403).json({
@@ -748,151 +811,161 @@ router.post("/create-after-verify", auth, requireRole("customer"), async (req, r
     const uniqueIds = [...new Set(items.map((x) => x.productId))];
     const products = await Product.find({ _id: { $in: uniqueIds }, isActive: true });
     if (products.length !== uniqueIds.length) return res.status(400).json({ error: "product_not_found" });
-    // Stock re-check
-    for (const it of items) {
-      const p = products.find(x => x._id.toString() === it.productId);
-      if (!p) return res.status(400).json({ error: "product_not_found" });
-      const qty = Number(it.quantity || 0);
-      if (it.variantSku) {
-        const v = (p.variants || []).find(v => v.sku === String(it.variantSku));
-        if (!v || (v.stock || 0) < qty) return res.status(400).json({ error: "stock_changed" });
-      } else if ((p.stock || 0) < qty) {
-        return res.status(400).json({ error: "stock_changed" });
-      }
-    }
-    const totals = computeTotals(products, items);
+
+    const totals = computeTotals(products, items, { pricingRole: "RETAILER" });
     const settings = await Settings.getDefaultSettings();
+    const { discount: coupDiscount, finalAmount: payableTotal, couponId } = await validateAndApplyCoupon(couponCode, totals.total);
 
-    const { discount: coupDiscount, finalAmount: payableTotal, couponId, coupon, commissionAmount } = await validateAndApplyCoupon(couponCode, totals.total, products);
+    let routed;
+    try {
+      routed = await buildRoutedOrderGroups({ cust, items, products, couponDiscount: coupDiscount });
+    } catch (routeErr) {
+      return res.status(routeErr.statusCode || 400).json({ error: routeErr.message || "stock_changed" });
+    }
 
-    const orderItems = totals.items.map((it) => {
-      const p = products.find(x => x._id.toString() === it.product.toString());
-      const v = it.variantSku ? (p?.variants || []).find(v => v.sku === String(it.variantSku)) : null;
-      return { 
-        product: it.product, 
-        variantSku: it.variantSku ? String(it.variantSku) : "", 
-        attributes: v ? (v.attributes instanceof Map ? Object.fromEntries(v.attributes) : v.attributes) : undefined,
-        name: it.name, 
-        price: it.price, 
-        gst: it.gst, 
-        quantity: it.quantity, 
-        lineTotal: it.lineTotal, 
-        image: (v?.images?.[0]?.url || p?.images?.[0]?.url || "") 
-      };
-    });
-    // Calculate user discount and partner commission
-    let userDiscountData = {
-      discountType: "PERCENT",
-      value: 0,
-      amount: coupDiscount
-    };
-    
-    let partnerCommissionData = {
-      couponId: couponId,
-      amount: commissionAmount || 0,
-      status: "PENDING"
-    };
+    const dSettings = cust.deliverySettings || { delhiveryEnabled: true, localDeliveryEnabled: false };
+    let deliveryChannel = "DELHIVERY";
+    if (dSettings.delhiveryEnabled && !dSettings.localDeliveryEnabled) {
+      deliveryChannel = "DELHIVERY";
+    } else if (!dSettings.delhiveryEnabled && dSettings.localDeliveryEnabled) {
+      deliveryChannel = "LOCAL_DELIVERY";
+    } else if (dSettings.delhiveryEnabled && dSettings.localDeliveryEnabled) {
+      deliveryChannel = reqDeliveryChannel === "LOCAL_DELIVERY" ? "LOCAL_DELIVERY" : "DELHIVERY";
+    }
 
-    const newOrderId = new mongoose.Types.ObjectId();
-    let creditTxnId = undefined;
-    let creditToUse = 0;
-
+    let totalCreditToUse = 0;
     if (applyCredit && paymentMethod === "RAZORPAY" && cust.isCreditEnabled && (cust.availableCredit || 0) > 0) {
-      creditToUse = Math.min(Number(cust.availableCredit || 0), payableTotal);
-      if (creditToUse > 0) {
+      totalCreditToUse = Math.min(Number(cust.availableCredit || 0), payableTotal);
+    }
+
+    let remainingCredit = totalCreditToUse;
+    const createdOrders = [];
+
+    for (let idx = 0; idx < routed.groups.length; idx++) {
+      const grp = routed.groups[idx];
+      const isLast = idx === routed.groups.length - 1;
+      const newOrderId = new mongoose.Types.ObjectId();
+
+      let groupCredit = 0;
+      if (totalCreditToUse > 0) {
+        groupCredit = isLast
+          ? Number(remainingCredit.toFixed(2))
+          : Number(((payableTotal > 0 ? (grp.payable / payableTotal) : 0) * totalCreditToUse).toFixed(2));
+        groupCredit = Math.min(groupCredit, grp.payable, remainingCredit);
+        remainingCredit = Math.max(0, remainingCredit - groupCredit);
+      }
+
+      let creditTxnId = undefined;
+      if (groupCredit > 0) {
         try {
           const { ledger } = await deductCreditForOrder({
             customerId: cust._id,
             orderId: newOrderId,
-            orderTotal: creditToUse,
+            orderTotal: groupCredit,
             customerName: cust.name
           });
           creditTxnId = ledger._id;
         } catch (cErr) {
           console.error("Credit deduction in split Razorpay failed:", cErr);
+          groupCredit = 0;
         }
       }
-    }
 
-    const doc = await Order.create({
-      _id: newOrderId,
-      customer: { id: cust._id, name: cust.name, phone: cust.phone, email: cust.email || "" },
-      shippingAddress: {
-        line1: cust.kyc?.addressLine1 || cust.address || "",
-        line2: cust.kyc?.addressLine2 || "",
-        city: cust.kyc?.city || "",
-        state: cust.kyc?.state || "",
-        pincode: cust.kyc?.pincode || ""
-      },
-      pickupAddress: {
-        line1: settings.pickupLine1 || "",
-        line2: settings.pickupLine2 || "",
-        city: settings.pickupCity || "",
-        state: settings.pickupState || "",
-        pincode: settings.pickupPincode || "",
-        country: settings.pickupCountry || "India"
-      },
-      pickupLocationName: settings.pickupName || process.env.DELHIVERY_PICKUP_LOCATION || "",
-      sellerGst: settings.companyGst || "",
-      items: orderItems,
-      totalEstimate: payableTotal,
-      couponCode: couponCode?.toUpperCase() || "",
-      couponDiscount: coupDiscount,
-      status: "CONFIRMED", // Razorpay orders are directly confirmed after successful payment
-      paymentMethod: creditToUse > 0 ? "CREDIT" : paymentMethod,
-      paymentStatus: paymentMethod === "COD_20" ? "PARTIAL" : "PAID",
-      creditTxnId,
-      creditAmountUsed: creditToUse,
-      splitPayment: creditToUse > 0 ? {
-        creditAmount: creditToUse,
-        onlineAmount: Math.max(0, payableTotal - creditToUse),
-        onlineMethod: "RAZORPAY"
-      } : undefined,
-      razorpayOrderId: razorpay_order_id,
-      razorpayPaymentId: razorpay_payment_id,
-      razorpaySignature: razorpay_signature,
-      notes: notes || "",
-      codAdvancePercent: paymentMethod === "COD_20" ? 20 : 0,
-      codDueAmount: paymentMethod === "COD_20" ? Number((payableTotal * 0.8).toFixed(2)) : 0,
-      userDiscount: userDiscountData,
-      partnerCommission: partnerCommissionData
-    });
+      const doc = await Order.create({
+        _id: newOrderId,
+        orderSource: "RETAILER",
+        fulfillmentType: grp.fulfillmentType,
+        assignedDistributor: grp.assignedDistributor,
+        splitGroupId: grp.splitGroupId,
+        distributorFinancials: grp.distributorFinancials,
+        customer: { id: cust._id, name: cust.name, phone: cust.phone, email: cust.email || "" },
+        shippingAddress: {
+          line1: cust.kyc?.addressLine1 || cust.address || "",
+          line2: cust.kyc?.addressLine2 || "",
+          city: cust.kyc?.city || "",
+          state: cust.kyc?.state || "",
+          pincode: cust.kyc?.pincode || ""
+        },
+        pickupAddress: {
+          line1: settings.pickupLine1 || "",
+          line2: settings.pickupLine2 || "",
+          city: settings.pickupCity || "",
+          state: settings.pickupState || "",
+          pincode: settings.pickupPincode || "",
+          country: settings.pickupCountry || "India"
+        },
+        pickupLocationName: settings.pickupName || process.env.DELHIVERY_PICKUP_LOCATION || "",
+        sellerGst: settings.companyGst || "",
+        items: grp.orderItems,
+        totalEstimate: grp.payable,
+        couponCode: couponCode?.toUpperCase() || "",
+        couponDiscount: grp.couponDiscount,
+        status: "CONFIRMED",
+        paymentMethod: groupCredit > 0 && groupCredit >= grp.payable ? "CREDIT" : paymentMethod,
+        paymentStatus: paymentMethod === "COD_20" ? "PARTIAL" : "PAID",
+        deliveryChannel,
+        localDelivery: deliveryChannel === "LOCAL_DELIVERY" ? { status: "PENDING" } : undefined,
+        creditTxnId,
+        creditAmountUsed: groupCredit,
+        creditTerms: groupCredit > 0 ? (creditTerms || undefined) : undefined,
+        splitPayment: groupCredit > 0 ? {
+          creditAmount: groupCredit,
+          onlineAmount: Math.max(0, grp.payable - groupCredit),
+          onlineMethod: "RAZORPAY"
+        } : undefined,
+        razorpayOrderId: razorpay_order_id,
+        razorpayPaymentId: razorpay_payment_id,
+        razorpaySignature: razorpay_signature,
+        notes: notes || "",
+        codAdvancePercent: paymentMethod === "COD_20" ? 20 : 0,
+        advancePaidAmount: paymentMethod === "COD_20" ? Number((grp.payable * 0.2).toFixed(2)) : 0,
+        codDueAmount: paymentMethod === "COD_20" ? Number((grp.payable * 0.8).toFixed(2)) : 0,
+        userDiscount: { discountType: "PERCENT", value: 0, amount: grp.couponDiscount }
+      });
+
+      try {
+        await deductInventoryForOrder(doc, { id: cust._id, role: "customer" });
+      } catch (stockErr) {
+        console.error("Failed to deduct inventory for order:", stockErr);
+      }
+
+      try {
+        await createBillFromData({
+          customerData: { phone: doc.customer.phone, name: doc.customer.name, email: doc.customer.email },
+          items: doc.items.map(it => ({
+            product: it.product,
+            variantSku: it.variantSku ? String(it.variantSku) : undefined,
+            quantity: it.quantity
+          })),
+          paymentType: groupCredit > 0 && groupCredit >= grp.payable ? "CREDIT" : paymentMethod,
+          existingOrderId: doc._id
+        });
+      } catch {}
+
+      try {
+        await sendRetailerOrderEmail({ order: doc, customer: cust });
+      } catch {}
+
+      if (deliveryChannel === "DELHIVERY") {
+        try { await tryCreateDelhiveryShipment(doc); } catch {}
+      }
+
+      createdOrders.push(doc);
+    }
 
     if (couponId) {
       await Coupon.findByIdAndUpdate(couponId, { $inc: { usedCount: 1 } });
     }
 
-    // --- INVENTORY DEDUCTION WITH LOGGING ---
-    try {
-      await deductInventoryForOrder(doc, { id: cust._id, role: "customer" });
-    } catch (stockErr) {
-      console.error("Failed to deduct inventory for order:", stockErr);
-    }
-    // ----------------------------------------
-
-    // Billing for online / credit payments
-    try {
-      await createBillFromData({
-        customerData: { phone: doc.customer.phone, name: doc.customer.name, email: doc.customer.email },
-        items: doc.items.map(it => ({ 
-          product: it.product, 
-          variantSku: it.variantSku ? String(it.variantSku) : undefined, 
-          quantity: it.quantity 
-        })),
-        paymentType: creditToUse > 0 ? "CREDIT" : paymentMethod,
-        existingOrderId: doc._id
-      });
-    } catch {}
-
-    // Send confirmation email to retailer with receipt and credit account update
-    try {
-      await sendRetailerOrderEmail({ order: doc, customer: cust });
-    } catch {}
-
-    // Attempt shipment creation (non-blocking)
-    try { await tryCreateDelhiveryShipment(doc); } catch {}
-    return res.json({ success: true, orderId: doc._id });
+    return res.json({
+      success: true,
+      orderId: createdOrders[0]._id,
+      order: createdOrders[0],
+      orders: createdOrders,
+      split: createdOrders.length > 1
+    });
   } catch (e) {
+    console.error("create-after-verify failed:", e);
     return res.status(500).json({ error: "order_create_failed" });
   }
 });
@@ -907,41 +980,38 @@ router.post("/verify-payment", async (req, res) => {
     .update(body.toString())
     .digest("hex");
 
-  if (expectedSignature === razorpay_signature) {
-    const order = await Order.findById(orderId);
-    if (!order) return res.status(404).json({ error: "order_not_found" });
+  if (expectedSignature !== razorpay_signature) {
+    return res.status(400).json({ error: "invalid_signature" });
+  }
 
-    // Re-validate stock and totals before marking paid
-    try {
-      const ids = order.items.map(i => i.product.toString());
-      const products = await Product.find({ _id: { $in: ids }, isActive: true });
-      // Stock check
-      for (const it of order.items) {
-        const p = products.find(x => x._id.toString() === it.product.toString());
-        if (!p) return res.status(400).json({ error: "product_not_found" });
-        const qty = Number(it.quantity || 0);
-        if (it.variantSku) {
-          const v = (p.variants || []).find(v => v.sku === String(it.variantSku));
-          if (!v || (v.stock || 0) < qty) return res.status(400).json({ error: "stock_changed" });
-        } else if ((p.stock || 0) < qty) {
-          return res.status(400).json({ error: "stock_changed" });
+  let orders = razorpay_order_id ? await Order.find({ razorpayOrderId: razorpay_order_id }) : [];
+  if (!orders.length && orderId) {
+    const single = await Order.findById(orderId);
+    if (single) orders = [single];
+  }
+  if (!orders.length) return res.status(404).json({ error: "order_not_found" });
+
+  for (const order of orders) {
+    if (!order.stockDeducted) {
+      try {
+        const ids = order.items.map(i => i.product.toString());
+        const products = await Product.find({ _id: { $in: ids }, isActive: true });
+        for (const it of order.items) {
+          const p = products.find(x => x._id.toString() === it.product.toString());
+          if (!p) return res.status(400).json({ error: "product_not_found" });
+          const qty = Number(it.quantity || 0);
+          if (order.fulfillmentType !== "DISTRIBUTOR") {
+            if (it.variantSku) {
+              const v = (p.variants || []).find(v => v.sku === String(it.variantSku));
+              if (!v || (v.stock || 0) < qty) return res.status(400).json({ error: "stock_changed" });
+            } else if ((p.stock || 0) < qty) {
+              return res.status(400).json({ error: "stock_changed" });
+            }
+          }
         }
+      } catch (e) {
+        return res.status(400).json({ error: "revalidation_failed" });
       }
-      // Totals check with possible new bulk pricing
-      const recomputeItems = order.items.map(it => ({
-        productId: it.product.toString(),
-        variantSku: it.variantSku ? it.variantSku.toString() : undefined,
-        quantity: it.quantity
-      }));
-      const totals = computeTotals(products, recomputeItems);
-      const expected = Math.round((order.paymentMethod === "COD_20" ? totals.total * 0.2 : totals.total) * 100);
-      // If amount drifted vs originally computed amount stored on order
-      const orderAmountPaise = Math.round((order.paymentMethod === "COD_20" ? order.totalEstimate * 0.2 : order.totalEstimate) * 100);
-      if (expected !== orderAmountPaise) {
-        return res.status(400).json({ error: "amount_mismatch" });
-      }
-    } catch (e) {
-      return res.status(400).json({ error: "revalidation_failed" });
     }
 
     if (order.paymentMethod === "COD_20") {
@@ -956,20 +1026,19 @@ router.post("/verify-payment", async (req, res) => {
     order.razorpaySignature = razorpay_signature;
     await order.save();
 
-    // Trigger automatic billing only for full online payments
     if (order.paymentMethod === "RAZORPAY") {
-    try {
-      await createBillFromData({
-        customerData: { phone: order.customer.phone, name: order.customer.name, email: order.customer.email },
-        items: order.items.map(it => ({ 
-          product: it.product, 
-          variantSku: it.variantSku ? String(it.variantSku) : undefined, 
-          quantity: it.quantity 
-        })),
-        paymentType: "RAZORPAY",
-        existingOrderId: order._id
-      });
-    } catch (err) {
+      try {
+        await createBillFromData({
+          customerData: { phone: order.customer.phone, name: order.customer.name, email: order.customer.email },
+          items: order.items.map(it => ({ 
+            product: it.product, 
+            variantSku: it.variantSku ? String(it.variantSku) : undefined, 
+            quantity: it.quantity 
+          })),
+          paymentType: "RAZORPAY",
+          existingOrderId: order._id
+        });
+      } catch (err) {
         console.error("Auto-billing failed after payment:", err);
       }
     }
@@ -991,17 +1060,14 @@ router.post("/verify-payment", async (req, res) => {
       });
       if (to) await sendEmail({ to, subject: `Payment confirmed - ${process.env.COMPANY_NAME || "Click2Kart"}`, html });
     } catch {}
-    
-    // Auto-create shipment (legacy CMU) after payment
-    try {
-      if (order.status === "CONFIRMED") {
-        // Optional: compute free shipping (mirror /calculate fallback)
+
+    if (order.deliveryChannel === "DELHIVERY") {
+      try {
         const base = Number(process.env.SHIPPING_BASE_CHARGE || 0);
         const perKg = Number(process.env.SHIPPING_PER_KG_CHARGE || 0);
         const minCharge = Number(process.env.SHIPPING_MIN_CHARGE || 0);
         const weight = Number(process.env.DELHIVERY_PACKAGE_WEIGHT || 1);
-        const variable = perKg * weight;
-        const amt = Math.max(minCharge, Math.round((base + variable) * 100) / 100);
+        const amt = Math.max(minCharge, Math.round((base + perKg * weight) * 100) / 100);
         order.shipping_charge = amt;
         order.shipping_discount = amt;
         await order.save();
@@ -1011,20 +1077,18 @@ router.post("/verify-payment", async (req, res) => {
           order.shipment_status = "CREATION_FAILED";
           await order.save();
         }
-      }
-    } catch {}
-    
-    res.json({ success: true, message: "payment_verified" });
-  } else {
-    res.status(400).json({ error: "invalid_signature" });
+      } catch {}
+    }
   }
+
+  res.json({ success: true, message: "payment_verified" });
 });
 
-// Manual Payment Submission (UPI/Bank) - create order pending approval
+// Manual Payment Submission (UPI/Bank) - create order pending approval (supports auto-split Distributor vs Admin)
 router.post("/manual-submit", auth, requireRole("customer"), async (req, res) => {
   const { items, amountPaid, utr, note, codAdvance20, couponCode, deliveryChannel: requestedChannel, applyCredit, creditTerms } = req.body || {};
   if (!Array.isArray(items) || items.length === 0) return res.status(400).json({ error: "no_items" });
-  const cust = await Customer.findById(req.user.id).select("name phone email isKycComplete kyc address deliverySettings isCreditEnabled availableCredit creditLimit usedCredit outstandingBalance");
+  const cust = await Customer.findById(req.user.id).select("name phone email isKycComplete kyc address distributorId deliverySettings isCreditEnabled availableCredit creditLimit usedCredit outstandingBalance");
   if (!cust) return res.status(404).json({ error: "customer_not_found" });
   if (!cust.isKycComplete || cust.kyc?.status !== "VERIFIED") {
     return res.status(403).json({
@@ -1036,15 +1100,21 @@ router.post("/manual-submit", auth, requireRole("customer"), async (req, res) =>
     });
   }
   try {
-    const ids = items.map((x) => x.productId);
-    const products = await Product.find({ _id: { $in: ids }, isActive: true });
-    if (products.length !== ids.length) return res.status(400).json({ error: "product_not_found" });
-    const totals = computeTotals(products, items);
+    const uniqueIds = [...new Set(items.map((x) => String(x.productId)))];
+    const products = await Product.find({ _id: { $in: uniqueIds }, isActive: true });
+    if (products.length !== uniqueIds.length) return res.status(400).json({ error: "product_not_found" });
+    const totals = computeTotals(products, items, { pricingRole: "RETAILER" });
     const settings = await Settings.getDefaultSettings();
 
-    const { discount: coupDiscount, finalAmount: payableTotal, couponId, coupon, commissionAmount } = await validateAndApplyCoupon(couponCode, totals.total, products);
+    const { discount: coupDiscount, finalAmount: payableTotal, couponId } = await validateAndApplyCoupon(couponCode, totals.total);
 
-    // Resolve delivery channel
+    let routed;
+    try {
+      routed = await buildRoutedOrderGroups({ cust, items, products, couponDiscount: coupDiscount });
+    } catch (routeErr) {
+      return res.status(routeErr.statusCode || 400).json({ error: routeErr.message || "stock_validation_failed" });
+    }
+
     let deliveryChannel = "DELHIVERY";
     const retailerDelivery = cust.deliverySettings || {};
     if (requestedChannel === "LOCAL_DELIVERY" && retailerDelivery.localDeliveryEnabled) {
@@ -1053,130 +1123,145 @@ router.post("/manual-submit", auth, requireRole("customer"), async (req, res) =>
       deliveryChannel = "LOCAL_DELIVERY";
     }
 
-    const orderItems = totals.items.map((it) => {
-      const p = products.find(x => x._id.toString() === it.product.toString());
-      const v = it.variantSku ? (p?.variants || []).find(v => v.sku === String(it.variantSku)) : null;
-      return { product: it.product, variantSku: it.variantSku, name: it.name, price: it.price, gst: it.gst, quantity: it.quantity, lineTotal: it.lineTotal, image: (v?.images?.[0]?.url || p?.images?.[0]?.url || "") };
-    });
-    // Calculate user discount and partner commission
-    let userDiscountData = {
-      discountType: "PERCENT",
-      value: 0,
-      amount: coupDiscount
-    };
-    
-    let partnerCommissionData = {
-      couponId: couponId,
-      amount: commissionAmount || 0,
-      status: "PENDING"
-    };
-
-    const newOrderId = new mongoose.Types.ObjectId();
-    let creditTxnId = undefined;
-    let creditToUse = 0;
-
+    let totalCreditToUse = 0;
     if (applyCredit && cust.isCreditEnabled && (cust.availableCredit || 0) > 0) {
-      creditToUse = Math.min(Number(cust.availableCredit || 0), payableTotal);
-      if (creditToUse > 0) {
+      totalCreditToUse = Math.min(Number(cust.availableCredit || 0), payableTotal);
+    }
+
+    let remainingCredit = totalCreditToUse;
+    const totalManualPaid = Number(amountPaid || Math.max(0, payableTotal - totalCreditToUse));
+    let remainingManual = totalManualPaid;
+    const createdOrders = [];
+
+    for (let idx = 0; idx < routed.groups.length; idx++) {
+      const grp = routed.groups[idx];
+      const isLast = idx === routed.groups.length - 1;
+      const newOrderId = new mongoose.Types.ObjectId();
+
+      let groupCredit = 0;
+      if (totalCreditToUse > 0) {
+        groupCredit = isLast
+          ? Number(remainingCredit.toFixed(2))
+          : Number(((payableTotal > 0 ? (grp.payable / payableTotal) : 0) * totalCreditToUse).toFixed(2));
+        groupCredit = Math.min(groupCredit, grp.payable, remainingCredit);
+        remainingCredit = Math.max(0, remainingCredit - groupCredit);
+      }
+
+      let creditTxnId = undefined;
+      if (groupCredit > 0) {
         try {
           const { ledger } = await deductCreditForOrder({
             customerId: cust._id,
             orderId: newOrderId,
-            orderTotal: creditToUse,
+            orderTotal: groupCredit,
             customerName: cust.name
           });
           creditTxnId = ledger._id;
         } catch (cErr) {
           console.error("Credit deduction in manual split failed:", cErr);
+          groupCredit = 0;
         }
       }
+
+      const groupManualPaid = isLast
+        ? Number(remainingManual.toFixed(2))
+        : Number(((payableTotal > 0 ? (grp.payable / payableTotal) : 0) * totalManualPaid).toFixed(2));
+      remainingManual = Math.max(0, remainingManual - groupManualPaid);
+      const remainingToPay = Math.max(0, grp.payable - groupCredit);
+
+      const doc = await Order.create({
+        _id: newOrderId,
+        orderSource: "RETAILER",
+        fulfillmentType: grp.fulfillmentType,
+        assignedDistributor: grp.assignedDistributor,
+        splitGroupId: grp.splitGroupId,
+        distributorFinancials: grp.distributorFinancials,
+        customer: { id: cust._id, name: cust.name, phone: cust.phone, email: cust.email || "" },
+        shippingAddress: {
+          line1: cust.kyc?.addressLine1 || cust.address || "",
+          line2: cust.kyc?.addressLine2 || "",
+          city: cust.kyc?.city || "",
+          state: cust.kyc?.state || "",
+          pincode: cust.kyc?.pincode || ""
+        },
+        pickupAddress: {
+          line1: settings.pickupLine1 || "",
+          line2: settings.pickupLine2 || "",
+          city: settings.pickupCity || "",
+          state: settings.pickupState || "",
+          pincode: settings.pickupPincode || "",
+          country: settings.pickupCountry || "India"
+        },
+        pickupLocationName: settings.pickupName || process.env.DELHIVERY_PICKUP_LOCATION || "",
+        sellerGst: settings.companyGst || "",
+        items: grp.orderItems,
+        totalEstimate: grp.payable,
+        couponCode: couponCode?.toUpperCase() || "",
+        couponDiscount: grp.couponDiscount,
+        status: "PENDING_ADMIN_APPROVAL",
+        paymentMethod: codAdvance20 ? "COD_20" : "MANUAL",
+        paymentStatus: "PAYMENT_SUBMITTED",
+        deliveryChannel,
+        localDelivery: deliveryChannel === "LOCAL_DELIVERY" ? { status: "PENDING" } : undefined,
+        notes: note || "",
+        manualPayment: { amountPaid: groupManualPaid, utr: String(utr || ""), note: String(note || "") },
+        creditTxnId,
+        creditAmountUsed: groupCredit,
+        creditTerms: groupCredit > 0 ? (creditTerms || {
+          tenureDays: 30,
+          autoPaySchedule: "WEEKLY",
+          weeklyDebitDay: "MONDAY",
+          installmentCount: 4,
+          installmentAmount: Math.ceil(groupCredit / 4)
+        }) : undefined,
+        splitPayment: groupCredit > 0 ? {
+          creditAmount: groupCredit,
+          onlineAmount: remainingToPay,
+          onlineMethod: "MANUAL"
+        } : undefined,
+        codAdvancePercent: codAdvance20 ? 20 : 0,
+        codDueAmount: codAdvance20 ? Number((grp.payable * 0.8).toFixed(2)) : 0,
+        userDiscount: { discountType: "PERCENT", value: 0, amount: grp.couponDiscount }
+      });
+
+      try {
+        await deductInventoryForOrder(doc, { id: cust._id, role: "customer" });
+      } catch (stockErr) {
+        console.error("Failed to deduct inventory for manual order:", stockErr);
+      }
+
+      try {
+        notifyAdmin("new_manual_payment", doc);
+      } catch {}
+
+      try {
+        await sendRetailerOrderEmail({
+          order: doc,
+          customer: cust,
+          statusNote: codAdvance20
+            ? "20% COD advance submitted. Our team will verify UTR and dispatch."
+            : groupCredit > 0
+            ? `Split payment: ₹${groupCredit.toLocaleString('en-IN')} paid via credit, and ₹${remainingToPay.toLocaleString('en-IN')} submitted via bank transfer (UTR: ${utr || '-'}). Awaiting admin verification.`
+            : `Bank payment submitted (UTR: ${utr || '-'}). Awaiting admin verification.`
+        });
+      } catch {}
+
+      createdOrders.push(doc);
     }
-
-    const remainingToPay = Math.max(0, payableTotal - creditToUse);
-
-    const doc = await Order.create({
-      _id: newOrderId,
-      customer: { id: cust._id, name: cust.name, phone: cust.phone, email: cust.email || "" },
-      shippingAddress: {
-        line1: cust.kyc?.addressLine1 || cust.address || "",
-        line2: cust.kyc?.addressLine2 || "",
-        city: cust.kyc?.city || "",
-        state: cust.kyc?.state || "",
-        pincode: cust.kyc?.pincode || ""
-      },
-      pickupAddress: {
-        line1: settings.pickupLine1 || "",
-        line2: settings.pickupLine2 || "",
-        city: settings.pickupCity || "",
-        state: settings.pickupState || "",
-        pincode: settings.pickupPincode || "",
-        country: settings.pickupCountry || "India"
-      },
-      pickupLocationName: settings.pickupName || process.env.DELHIVERY_PICKUP_LOCATION || "",
-      sellerGst: settings.companyGst || "",
-      items: orderItems,
-      totalEstimate: payableTotal,
-      couponCode: couponCode?.toUpperCase() || "",
-      couponDiscount: coupDiscount,
-      status: "PENDING_ADMIN_APPROVAL",
-      paymentMethod: codAdvance20 ? "COD_20" : "MANUAL",
-      paymentStatus: "PAYMENT_SUBMITTED",
-      deliveryChannel,
-      localDelivery: deliveryChannel === "LOCAL_DELIVERY" ? { status: "PENDING" } : undefined,
-      notes: note || "",
-      manualPayment: { amountPaid: Number(amountPaid || remainingToPay), utr: String(utr || ""), note: String(note || "") },
-      creditTxnId,
-      creditAmountUsed: creditToUse,
-      creditTerms: creditToUse > 0 ? (creditTerms || {
-        tenureDays: 30,
-        autoPaySchedule: "WEEKLY",
-        weeklyDebitDay: "MONDAY",
-        installmentCount: 4,
-        installmentAmount: Math.ceil(creditToUse / 4)
-      }) : undefined,
-      splitPayment: creditToUse > 0 ? {
-        creditAmount: creditToUse,
-        onlineAmount: remainingToPay,
-        onlineMethod: "MANUAL"
-      } : undefined,
-      codAdvancePercent: codAdvance20 ? 20 : 0,
-      codDueAmount: codAdvance20 ? Number((payableTotal * 0.8).toFixed(2)) : 0,
-      userDiscount: userDiscountData,
-      partnerCommission: partnerCommissionData
-    });
 
     if (couponId) {
       await Coupon.findByIdAndUpdate(couponId, { $inc: { usedCount: 1 } });
     }
 
-    // --- INVENTORY DEDUCTION WITH LOGGING ---
-    try {
-      await deductInventoryForOrder(doc, { id: cust._id, role: "customer" });
-    } catch (stockErr) {
-      console.error("Failed to deduct inventory for manual order:", stockErr);
-    }
-    // ----------------------------------------
-    
-    // Notify admin via WebSocket
-    try {
-      notifyAdmin("new_manual_payment", doc);
-    } catch (err) {
-      console.error("Failed to notify admin via socket:", err);
-    }
-
-    try {
-      await sendRetailerOrderEmail({
-        order: doc,
-        customer: cust,
-        statusNote: codAdvance20
-          ? "20% COD advance submitted. Our team will verify UTR and dispatch."
-          : creditToUse > 0
-          ? `Split payment: ₹${creditToUse.toLocaleString('en-IN')} paid via credit, and ₹${remainingToPay.toLocaleString('en-IN')} submitted via bank transfer (UTR: ${utr || '-'}). Awaiting admin verification.`
-          : `Bank payment submitted (UTR: ${utr || '-'}). Awaiting admin verification.`
-      });
-    } catch {}
-    return res.json({ success: true, orderId: doc._id });
-  } catch {
+    return res.json({
+      success: true,
+      orderId: createdOrders[0]._id,
+      order: createdOrders[0],
+      orders: createdOrders,
+      split: createdOrders.length > 1
+    });
+  } catch (err) {
+    console.error("manual-submit failed:", err);
     return res.status(500).json({ error: "manual_submit_failed" });
   }
 });
@@ -1438,7 +1523,9 @@ router.get("/my-orders", async (req, res) => {
 router.get("/my", auth, requireRole("customer"), async (req, res) => {
   const cust = await Customer.findById(req.user.id).select("phone email");
   if (!cust) return res.status(404).json({ error: "not_found" });
-  const items = await Order.find({ "customer.phone": cust.phone }).sort({ createdAt: -1 });
+  const items = await Order.find({ "customer.phone": cust.phone, orderSource: { $ne: "DISTRIBUTOR" } })
+    .populate("assignedDistributor", "name businessName")
+    .sort({ createdAt: -1 });
   res.json(items);
 });
 
@@ -1450,7 +1537,9 @@ router.get("/my/:id", auth, requireRole("customer"), async (req, res) => {
     const cust = await Customer.findById(req.user.id).lean();
     if (!cust) return res.status(404).json({ error: "customer_not_found" });
 
-    const order = await Order.findById(req.params.id).lean();
+    const order = await Order.findById(req.params.id)
+      .populate("assignedDistributor", "name businessName phone email")
+      .lean();
     if (!order) return res.status(404).json({ error: "order_not_found" });
 
     // Authorization check
@@ -1507,7 +1596,9 @@ router.get("/receipt/:id", async (req, res) => {
     if (!mongoose.isValidObjectId(req.params.id)) {
       return res.status(400).json({ error: "invalid_id" });
     }
-    const order = await Order.findById(req.params.id).lean();
+    const order = await Order.findById(req.params.id)
+      .populate("assignedDistributor", "name businessName")
+      .lean();
     if (!order) return res.status(404).json({ error: "order_not_found" });
 
     // Populate customer info if buyer details not explicitly saved
@@ -1552,7 +1643,7 @@ router.get("/receipt/:id", async (req, res) => {
 });
 
 router.get("/", auth, requirePermission("orders"), async (req, res) => {
-  const status = req.query.status;
+  const { status, orderSource, fulfillmentType } = req.query;
   const page = Math.max(1, parseInt(req.query.page) || 1);
   const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
   const filter = {};
@@ -1562,13 +1653,20 @@ router.get("/", auth, requirePermission("orders"), async (req, res) => {
     // By default, exclude orders waiting for manual payment verification
     filter.status = { $ne: "PENDING_ADMIN_APPROVAL" };
   }
-  const items = await Order.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit);
+  if (orderSource) filter.orderSource = orderSource;
+  if (fulfillmentType) filter.fulfillmentType = fulfillmentType;
+
+  const items = await Order.find(filter)
+    .populate("assignedDistributor", "name businessName email phone")
+    .sort({ createdAt: -1 })
+    .skip((page - 1) * limit)
+    .limit(limit);
   res.json({ page, limit, count: items.length, items });
 });
 
 router.get("/:id", auth, requirePermission("orders"), async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: "invalid_id" });
-  const doc = await Order.findById(req.params.id);
+  const doc = await Order.findById(req.params.id).populate("assignedDistributor", "name businessName email phone");
   if (!doc) return res.status(404).json({ error: "not_found" });
   res.json(doc);
 });
@@ -1591,10 +1689,10 @@ router.patch("/:id/status", auth, requireRole("admin"), async (req, res) => {
       NEW: new Set(["CONFIRMED", "PROCESSING", "CANCELLED"]),
       PENDING_CASH_APPROVAL: new Set(["CONFIRMED", "CANCELLED"]),
       PENDING_ADMIN_APPROVAL: new Set(["CONFIRMED", "CANCELLED"]),
-      CONFIRMED: new Set(["PROCESSING", "PACKED", "SHIPPED", "CANCELLED"]),
-      PROCESSING: new Set(["PACKED", "SHIPPED", "CANCELLED"]),
-      PACKED: new Set(["SHIPPED", "CANCELLED"]),
-      SHIPPED: new Set(["DELIVERED", "RETURNED"]),
+      CONFIRMED: new Set(["PROCESSING", "PACKED", "SHIPPED", "DELIVERED", "FULFILLED", "CANCELLED"]),
+      PROCESSING: new Set(["PACKED", "SHIPPED", "DELIVERED", "FULFILLED", "CANCELLED"]),
+      PACKED: new Set(["SHIPPED", "DELIVERED", "FULFILLED", "CANCELLED"]),
+      SHIPPED: new Set(["DELIVERED", "FULFILLED", "RETURNED"]),
       DELIVERED: new Set(["FULFILLED", "RETURNED"]),
       CANCELLED: new Set([]),
       RETURNED: new Set([]),
@@ -1629,14 +1727,14 @@ router.patch("/:id/status", auth, requireRole("admin"), async (req, res) => {
         console.error("Credit reversal on admin cancel failed:", revErr);
       }
 
-      // Restore product stock with full StockTxn and AuditLog tracking
+      // Restore product stock with full StockTxn and AuditLog tracking (Admin or Distributor inventory)
       try {
         await restoreInventoryForOrder(order, { id: req.user?.id, role: req.user?.role || "admin" }, reason || "Cancelled by administrator");
       } catch (stockErr) {
         console.error("Failed to restore stock on admin cancel:", stockErr);
       }
 
-      // Send cancellation email to retailer
+      // Send cancellation email to retailer/distributor
       try {
         sendRetailerOrderEmail({
           order,
@@ -1645,6 +1743,13 @@ router.patch("/:id/status", auth, requireRole("admin"), async (req, res) => {
         });
       } catch (emailErr) {
         console.error("Failed to send admin cancellation email:", emailErr);
+      }
+    } else if ((status === "DELIVERED" || status === "FULFILLED") && order.orderSource === "DISTRIBUTOR") {
+      // Auto-credit Distributor's read-only inventory when Admin marks purchase order DELIVERED/FULFILLED
+      try {
+        await addStockToDistributorFromOrder(order, { id: req.user?.id, role: req.user?.role || "admin" });
+      } catch (distStockErr) {
+        console.error("Failed to credit distributor inventory:", distStockErr);
       }
     }
 
@@ -1825,11 +1930,14 @@ router.patch("/:id/deliver", auth, requireRole("admin"), async (req, res) => {
   const prev2 = order.status;
   if (prev2 !== "SHIPPED") return res.status(400).json({ error: "invalid_transition" });
   order.status = "DELIVERED";
-  // Set partner commission to settled when order is delivered
-  if (order.partnerCommission) {
-    order.partnerCommission.status = "SETTLED";
-  }
   await order.save();
+  if (order.orderSource === "DISTRIBUTOR") {
+    try {
+      await addStockToDistributorFromOrder(order, { id: req.user?.id, role: req.user?.role || "admin" });
+    } catch (distStockErr) {
+      console.error("Failed to credit distributor inventory on deliver:", distStockErr);
+    }
+  }
   try {
     await AuditLog.create({ actorId: req.user?.id || "", actorRole: req.user?.role || "", type: "ORDER_STATUS", entityType: "ORDER", entityId: order._id.toString(), note: `Status ${prev2} → DELIVERED` });
     const to = order.customer?.email || process.env.MAIL_TO || process.env.COMPANY_EMAIL || process.env.MAIL_FROM;
@@ -1995,14 +2103,18 @@ router.patch("/:id/local-delivery", auth, requireRole("admin"), async (req, res)
   } else if (status === "DELIVERED") {
     order.status = "DELIVERED";
     order.localDelivery.deliveredAt = order.localDelivery.deliveredAt || new Date();
-    if (order.partnerCommission) {
-      order.partnerCommission.status = "SETTLED";
-    }
   } else if (status === "CANCELLED") {
     order.status = "CANCELLED";
   }
 
   await order.save();
+  if (status === "DELIVERED" && order.orderSource === "DISTRIBUTOR") {
+    try {
+      await addStockToDistributorFromOrder(order, { id: req.user?.id, role: req.user?.role || "admin" });
+    } catch (distStockErr) {
+      console.error("Failed to credit distributor inventory on local deliver:", distStockErr);
+    }
+  }
 
   try {
     await AuditLog.create({

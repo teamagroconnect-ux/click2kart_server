@@ -29,6 +29,7 @@ const billSchema = new mongoose.Schema(
   {
     invoiceNumber: { type: String, required: true, unique: true },
     customer: { type: mongoose.Schema.Types.ObjectId, ref: "Customer" },
+    distributor: { type: mongoose.Schema.Types.ObjectId, ref: "Distributor" },
     offlineCustomer: { type: mongoose.Schema.Types.ObjectId, ref: "OfflineCustomer" },
     customerDetails: {
       name: { type: String, required: true },

@@ -43,7 +43,7 @@ const customerSchema = new mongoose.Schema(
       state: { type: String, default: "" },
       pincode: { type: String, default: "" },
       profilePicture: { type: String, default: "" },
-      partnerInviteCode: { type: String, default: "" },
+      distributorInviteCode: { type: String, default: "" },
       status: { 
         type: String, 
         enum: ['NOT_SUBMITTED', 'PENDING_VERIFICATION', 'VERIFIED', 'REJECTED'], 
@@ -55,7 +55,7 @@ const customerSchema = new mongoose.Schema(
       rejectionReason: { type: String, default: "" },
       isLocked: { type: Boolean, default: false }
     },
-    partnerId: { type: mongoose.Schema.Types.ObjectId, ref: "Partner", default: null },
+    distributorId: { type: mongoose.Schema.Types.ObjectId, ref: "Distributor", default: null },
     isKycComplete: { type: Boolean, default: false },
     isCreditEnabled: { type: Boolean, default: false },
     creditLimit: { type: Number, default: 0 },

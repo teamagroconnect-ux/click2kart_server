@@ -114,21 +114,21 @@ export const sendOTP = async (email, otp, purpose = "ACCOUNT_VERIFICATION") => {
   const subject =
     purpose === "FORGOT_PASSWORD"
       ? `Reset Your Password - ${company}`
-      : purpose === "PARTNER_LOGIN"
-      ? `Partner Portal Access OTP - ${company}`
-      : purpose === "PARTNER_SIGNUP"
-      ? `Partner Application OTP - ${company}`
+      : purpose === "DISTRIBUTOR_LOGIN"
+      ? `Distributor Portal Access OTP - ${company}`
+      : purpose === "DISTRIBUTOR_SIGNUP"
+      ? `Distributor Application OTP - ${company}`
       : `Email Verification OTP - ${company}`;
   
   const title =
     purpose === "FORGOT_PASSWORD" ? "Reset Password" :
-    purpose === "PARTNER_LOGIN" ? "Partner Login" :
-    purpose === "PARTNER_SIGNUP" ? "Partner Application" : "Verify Email";
+    purpose === "DISTRIBUTOR_LOGIN" ? "Distributor Login" :
+    purpose === "DISTRIBUTOR_SIGNUP" ? "Distributor Application" : "Verify Email";
 
   const intro =
     purpose === "FORGOT_PASSWORD" ? "You requested to reset your password. Use the secure code below." :
-    purpose === "PARTNER_LOGIN" ? "Use the one-time password below to access your Partner Dashboard." :
-    purpose === "PARTNER_SIGNUP" ? "Use the secure code below to verify your email and complete your partner application." :
+    purpose === "DISTRIBUTOR_LOGIN" ? "Use the one-time password below to access your Distributor Dashboard." :
+    purpose === "DISTRIBUTOR_SIGNUP" ? "Use the secure code below to verify your email and complete your distributor application." :
     "Use the secure code below to verify your email and complete your setup.";
 
   const html = `
@@ -153,10 +153,10 @@ export const sendOTP = async (email, otp, purpose = "ACCOUNT_VERIFICATION") => {
   return sendEmail({ to: email, subject, html });
 };
 
-export const sendPartnerWelcome = async (partner) => {
+export const sendDistributorWelcome = async (distributor) => {
   const company = process.env.COMPANY_NAME || "Click2Kart";
   const logoUrl = `${(process.env.CLIENT_URL && process.env.CLIENT_URL.replace(/\/$/, "")) || "https://click2kart.net"}/layoutlogo.png`;
-  const subject = `Welcome to ${company} Partner Program`;
+  const subject = `Welcome to ${company} Distributor Program`;
   const baseUrl =
     (process.env.CLIENT_URL && process.env.CLIENT_URL.replace(/\/$/, "")) ||
     "https://click2kart.net";
@@ -167,50 +167,50 @@ export const sendPartnerWelcome = async (partner) => {
         <a href="${baseUrl}" style="text-decoration:none">
           <img src="${logoUrl}" alt="${company}" style="height:60px;width:auto;object-fit:contain;margin-bottom:20px" />
         </a>
-        <div style="font-size:12px; letter-spacing:.3em; color:#7c3aed; background:#f5f3ff; border:1px solid #e9d5ff; display:inline-block; padding:8px 20px; border-radius:100px; font-weight:900; text-transform:uppercase; margin-bottom:24px;">${company} PARTNER</div>
-        <h1 style="margin:0 0 12px; font-size:32px; color:#0f172a; font-weight:900; letter-spacing:-0.02em;">Welcome Aboard, ${partner.name || 'Partner'}!</h1>
+        <div style="font-size:12px; letter-spacing:.3em; color:#7c3aed; background:#f5f3ff; border:1px solid #e9d5ff; display:inline-block; padding:8px 20px; border-radius:100px; font-weight:900; text-transform:uppercase; margin-bottom:24px;">${company} DISTRIBUTOR</div>
+        <h1 style="margin:0 0 12px; font-size:32px; color:#0f172a; font-weight:900; letter-spacing:-0.02em;">Welcome Aboard, ${distributor.name || 'Distributor'}!</h1>
         <p style="color:#64748b; line-height:1.7; font-size:15px; margin:0;">
-          Your partner account has been approved and is ready to use!
+          Your distributor account has been approved and is ready to use!
         </p>
       </div>
 
       <div style="background:#f8fafc; border:1px solid #f1f5f9; border-radius:16px; padding:24px; margin-bottom:24px;">
         <div style="display:flex; justify-content:space-between; padding:12px 0; border-bottom:1px solid #f1f5f9;">
           <div style="font-size:11px; color:#94a3b8; font-weight:800; letter-spacing:.1em; text-transform:uppercase;">Name:</div>
-          <div style="font-size:14px; color:#1e293b; font-weight:700;">${partner.name}</div>
+          <div style="font-size:14px; color:#1e293b; font-weight:700;">${distributor.name}</div>
         </div>
-        ${partner.email ? `
+        ${distributor.email ? `
         <div style="display:flex; justify-content:space-between; padding:12px 0; border-bottom:1px solid #f1f5f9;">
           <div style="font-size:11px; color:#94a3b8; font-weight:800; letter-spacing:.1em; text-transform:uppercase;">Email:</div>
-          <div style="font-size:14px; color:#1e293b; font-weight:700;">${partner.email}</div>
+          <div style="font-size:14px; color:#1e293b; font-weight:700;">${distributor.email}</div>
         </div>
         ` : ''}
-        ${partner.phone ? `
+        ${distributor.phone ? `
         <div style="display:flex; justify-content:space-between; padding:12px 0; border-bottom:1px solid #f1f5f9;">
           <div style="font-size:11px; color:#94a3b8; font-weight:800; letter-spacing:.1em; text-transform:uppercase;">Phone:</div>
-          <div style="font-size:14px; color:#1e293b; font-weight:700;">${partner.phone}</div>
+          <div style="font-size:14px; color:#1e293b; font-weight:700;">${distributor.phone}</div>
         </div>
         ` : ''}
-        ${partner.inviteCode ? `
+        ${distributor.inviteCode ? `
         <div style="display:flex; justify-content:space-between; padding:12px 0;">
-          <div style="font-size:11px; color:#94a3b8; font-weight:800; letter-spacing:.1em; text-transform:uppercase;">Your Invite Code:</div>
-          <div style="font-size:18px; color:#7c3aed; font-weight:900; letter-spacing:4px;">${partner.inviteCode}</div>
+          <div style="font-size:11px; color:#94a3b8; font-weight:800; letter-spacing:.1em; text-transform:uppercase;">Your Distributor Invite Code:</div>
+          <div style="font-size:18px; color:#7c3aed; font-weight:900; letter-spacing:4px;">${distributor.inviteCode}</div>
         </div>
         ` : ''}
       </div>
 
       <div style="text-align:center; margin-bottom:24px;">
-        <a href="${baseUrl}/partner/login" style="display:inline-block; padding:16px 32px; background:linear-gradient(135deg,#7c3aed,#6366f1); color:#fff; text-decoration:none; border-radius:14px; font-weight:800; font-size:14px; box-shadow:0 10px 20px rgba(124,58,237,0.3);">
-          Login to Partner Dashboard
+        <a href="${baseUrl}/distributor/login" style="display:inline-block; padding:16px 32px; background:linear-gradient(135deg,#7c3aed,#6366f1); color:#fff; text-decoration:none; border-radius:14px; font-weight:800; font-size:14px; box-shadow:0 10px 20px rgba(124,58,237,0.3);">
+          Login to Distributor Dashboard
         </a>
       </div>
 
       <div style="margin:32px 0; padding:24px; background:#f5f3ff; border:1px solid #e9d5ff; border-radius:16px; text-align:center;">
         <h3 style="margin:0 0 12px; color:#7c3aed; font-size:16px; font-weight:800;">What's Next?</h3>
         <ul style="list-style:none; padding:0; margin:0; text-align:left; color:#64748b; font-size:14px; line-height:1.8;">
-          <li style="padding:8px 0; border-bottom:1px solid #e9d5ff;">&bull; Complete your profile and bank details</li>
-          <li style="padding:8px 0; border-bottom:1px solid #e9d5ff;">&bull; Get your unique referral coupon codes</li>
-          <li style="padding:8px 0;">&bull; Start referring businesses and earn commissions!</li>
+          <li style="padding:8px 0; border-bottom:1px solid #e9d5ff;">&bull; Purchase wholesale stock from Admin at exclusive distributor prices</li>
+          <li style="padding:8px 0; border-bottom:1px solid #e9d5ff;">&bull; Share your invite code with retailers to link them to your distribution</li>
+          <li style="padding:8px 0;">&bull; Pack routed retailer orders from your inventory and earn margins!</li>
         </ul>
       </div>
 
@@ -223,81 +223,7 @@ export const sendPartnerWelcome = async (partner) => {
     </div>
   `;
   
-  if (partner.email) {
-    return sendEmail({ to: partner.email, subject, html });
-  }
-};
-
-export const sendPartnerCoupon = async (partner, coupon) => {
-  const company = process.env.COMPANY_NAME || "Click2Kart";
-  const logoUrl = `${(process.env.CLIENT_URL && process.env.CLIENT_URL.replace(/\/$/, "")) || "https://click2kart.net"}/layoutlogo.png`;
-  const subject = `New Coupon Code Assigned - ${coupon.code}`;
-  
-  const html = `
-    <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif; max-width:560px; margin:20px auto; padding:40px; border:1px solid #f1f5f9; border-radius:24px; background:#ffffff; box-shadow:0 20px 40px rgba(0,0,0,0.03);">
-      <div style="text-align:center; margin-bottom:32px;">
-        <a href="${(process.env.CLIENT_URL || "https://click2kart.net")}" style="text-decoration:none">
-          <img src="${logoUrl}" alt="${company}" style="height:60px;width:auto;object-fit:contain;margin-bottom:20px" />
-        </a>
-        <div style="font-size:12px; letter-spacing:.3em; color:#7c3aed; background:#f5f3ff; border:1px solid #e9d5ff; display:inline-block; padding:8px 20px; border-radius:100px; font-weight:900; text-transform:uppercase; margin-bottom:24px;">${company} PARTNER</div>
-        <h1 style="margin:0 0 12px; font-size:32px; color:#0f172a; font-weight:900; letter-spacing:-0.02em;">New Coupon Code!</h1>
-        <p style="color:#64748b; line-height:1.7; font-size:15px; margin:0;">
-          A new coupon has been assigned to you. Share it to earn commissions!
-        </p>
-      </div>
-
-      <div style="background:linear-gradient(135deg,#0f172a,#1e293b); border-radius:20px; padding:32px; text-align:center; margin-bottom:32px;">
-        <div style="font-size:11px; letter-spacing:.2em; color:#94a3b8; text-transform:uppercase; font-weight:800; margin-bottom:12px;">Your Coupon Code</div>
-        <div style="font-size:40px; font-weight:900; color:#fff; letter-spacing:6px; margin-bottom:16px;">${coupon.code}</div>
-        <div style="display:flex; justify-content:center; gap:16px; flex-wrap:wrap;">
-          <div style="text-align:center;">
-            <div style="font-size:11px; color:#94a3b8; font-weight:700; text-transform:uppercase; letter-spacing:.1em;">Commission</div>
-            <div style="font-size:20px; font-weight:900; color:#22c55e;">${coupon.partnerCommissionPercent || 0}%</div>
-          </div>
-          <div style="text-align:center;">
-            <div style="font-size:11px; color:#94a3b8; font-weight:700; text-transform:uppercase; letter-spacing:.1em;">Type</div>
-            <div style="font-size:20px; font-weight:900; color:#eab308;">${coupon.type}</div>
-          </div>
-          ${coupon.expiryDate ? `
-          <div style="text-align:center;">
-            <div style="font-size:11px; color:#94a3b8; font-weight:700; text-transform:uppercase; letter-spacing:.1em;">Expires</div>
-            <div style="font-size:20px; font-weight:900; color:#f87171;">${new Date(coupon.expiryDate).toLocaleDateString()}</div>
-          </div>
-          ` : ''}
-        </div>
-      </div>
-
-      <div style="background:#f8fafc; border:1px solid #f1f5f9; border-radius:16px; padding:24px; margin-bottom:24px;">
-        <h3 style="margin:0 0 12px; color:#1e293b; font-size:16px; font-weight:800;">Coupon Details</h3>
-        <div style="display:flex; justify-content:space-between; padding:12px 0; border-bottom:1px solid #f1f5f9;">
-          <div style="font-size:11px; color:#94a3b8; font-weight:800; letter-spacing:.1em; text-transform:uppercase;">Discount:</div>
-          <div style="font-size:14px; color:#1e293b; font-weight:700;">${coupon.type === 'PERCENT' ? coupon.value + '%' : '₹' + coupon.value}</div>
-        </div>
-        ${coupon.minOrderValue ? `
-        <div style="display:flex; justify-content:space-between; padding:12px 0; border-bottom:1px solid #f1f5f9;">
-          <div style="font-size:11px; color:#94a3b8; font-weight:800; letter-spacing:.1em; text-transform:uppercase;">Min Order:</div>
-          <div style="font-size:14px; color:#1e293b; font-weight:700;">₹${coupon.minOrderValue}</div>
-        </div>
-        ` : ''}
-        ${coupon.maxDiscount ? `
-        <div style="display:flex; justify-content:space-between; padding:12px 0;">
-          <div style="font-size:11px; color:#94a3b8; font-weight:800; letter-spacing:.1em; text-transform:uppercase;">Max Discount:</div>
-          <div style="font-size:14px; color:#1e293b; font-weight:700;">₹${coupon.maxDiscount}</div>
-        </div>
-        ` : ''}
-      </div>
-
-      <div style="margin-top:32px; text-align:center; color:#94a3b8; font-size:13px; line-height:1.6;">
-        Share this coupon with your referrals to start earning commissions on every sale!
-        <br/>If you have any questions, mail us at: <a href="mailto:support@click2kart.net" style="color:#7c3aed;font-weight:700;text-decoration:none">support@click2kart.net</a>
-        <br/><br/>
-        &copy; ${new Date().getFullYear()} ${company.toUpperCase()}. ALL RIGHTS RESERVED.
-      </div>
-    </div>
-  `;
-  
-  const emailToSend = partner.email || coupon.partnerEmail;
-  if (emailToSend) {
-    return sendEmail({ to: emailToSend, subject, html });
+  if (distributor.email) {
+    return sendEmail({ to: distributor.email, subject, html });
   }
 };

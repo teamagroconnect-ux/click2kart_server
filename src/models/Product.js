@@ -11,6 +11,7 @@ const productSchema = new mongoose.Schema(
     slug: { type: String, trim: true, unique: true, sparse: true },
     description: { type: String, default: "" },
     price: { type: Number, required: true, min: 0 },
+    distributorPrice: { type: Number, min: 0 },
     sku: { type: String, trim: true, index: true }, // Top-level SKU for simple products
     hsnCode: { type: String, default: "" },
     brand: { type: mongoose.Schema.Types.ObjectId, ref: "Brand", default: null, index: true },
@@ -61,6 +62,7 @@ const productSchema = new mongoose.Schema(
           _id: { type: mongoose.Schema.Types.ObjectId, default: () => new mongoose.Types.ObjectId() },
           attributes: { type: Map, of: String }, // Flexible map for dynamic attributes
           price: { type: Number, min: 0 },
+          distributorPrice: { type: Number, min: 0 },
           mrp: { type: Number, min: 0 },
           stock: { type: Number, min: 0, default: 0 },
           sku: { type: String },
@@ -78,10 +80,6 @@ const productSchema = new mongoose.Schema(
     ratingAvg: { type: Number, default: 0, min: 0, max: 5 },
     ratingCount: { type: Number, default: 0, min: 0 },
     priceTrend: { type: Number, enum: [0, 1], default: 0 }, // 0 = down, 1 = up
-    partnerBenefit: {
-      discountType: { type: String, enum: ["PERCENT", "FLAT"], default: "PERCENT" },
-      value: { type: Number, default: 0, min: 0 }
-    },
     userDiscount: {
       discountType: { type: String, enum: ["PERCENT", "FLAT"], default: "PERCENT" },
       value: { type: Number, default: 0, min: 0 }

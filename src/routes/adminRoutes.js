@@ -5,7 +5,7 @@ import Product from "../models/Product.js";
 import Customer from "../models/Customer.js";
 import OfflineCustomer from "../models/OfflineCustomer.js";
 import Bill from "../models/Bill.js";
-import Partner from "../models/Partner.js";
+import Distributor from "../models/Distributor.js";
 import { sendEmail } from "../lib/mailer.js";
 
 import Admin from "../models/Admin.js";
@@ -314,15 +314,17 @@ router.get("/customers", auth, requirePermission("customers"), async (req, res) 
   
   const customers = await Customer.find(filter).sort({ createdAt: -1 });
   
-  // Enrich with order counts and partner details
+  // Enrich with order counts and distributor details
   const Order = (await import("../models/Order.js")).default;
   const enriched = await Promise.all(customers.map(async (c) => {
     const orderCount = await Order.countDocuments({ "customer.phone": c.phone });
-    let partner = null;
-    if (c.kyc?.partnerInviteCode) {
-      partner = await Partner.findOne({ inviteCode: c.kyc.partnerInviteCode });
+    let distributor = null;
+    if (c.distributorId) {
+      distributor = await Distributor.findById(c.distributorId).select("-password -otp -otpExpiry");
+    } else if (c.kyc?.distributorInviteCode) {
+      distributor = await Distributor.findOne({ inviteCode: c.kyc.distributorInviteCode }).select("-password -otp -otpExpiry");
     }
-    return { ...c.toObject(), orderCount, partner: partner ? partner.toObject() : null };
+    return { ...c.toObject(), orderCount, distributor: distributor ? distributor.toObject() : null };
   }));
 
   res.json(enriched);
@@ -343,37 +345,39 @@ router.get("/customers/:id", auth, requirePermission("customers"), async (req, r
   const orders = await Order.find({ "customer.phone": user.phone }).sort({ createdAt: -1 }).limit(10);
   const bills = await Bill.find({ customer: user._id }).sort({ createdAt: -1 }).limit(10);
   
-  let partner = null;
-  if (user.kyc?.partnerInviteCode) {
-    partner = await Partner.findOne({ inviteCode: user.kyc.partnerInviteCode });
+  let distributor = null;
+  if (user.distributorId) {
+    distributor = await Distributor.findById(user.distributorId).select("-password -otp -otpExpiry");
+  } else if (user.kyc?.distributorInviteCode) {
+    distributor = await Distributor.findOne({ inviteCode: user.kyc.distributorInviteCode }).select("-password -otp -otpExpiry");
   }
   
-  res.json({ user, orders, bills, partner: partner ? partner.toObject() : null });
+  res.json({ user, orders, bills, distributor: distributor ? distributor.toObject() : null });
 });
 
-router.get("/partners/invite/:code", auth, requireRole("admin"), async (req, res) => {
+router.get("/distributors/invite/:code", auth, requireRole("admin"), async (req, res) => {
   const code = String(req.params.code || "").trim();
   if (!/^\d{4}$/.test(code)) {
     return res.status(400).json({ error: "invalid_invite_code" });
   }
 
-  const partner = await Partner.findOne({ inviteCode: code });
-  if (!partner) return res.status(404).json({ error: "partner_not_found" });
+  const distributor = await Distributor.findOne({ inviteCode: code });
+  if (!distributor) return res.status(404).json({ error: "distributor_not_found" });
 
   res.json({
-    _id: partner._id,
-    name: partner.name,
-    email: partner.email,
-    phone: partner.phone,
-    businessName: partner.businessName,
-    gstNumber: partner.gstNumber,
-    panNumber: partner.panNumber,
-    address: partner.address,
-    city: partner.city,
-    district: partner.district,
-    state: partner.state,
-    pincode: partner.pincode,
-    inviteCode: partner.inviteCode
+    _id: distributor._id,
+    name: distributor.name,
+    email: distributor.email,
+    phone: distributor.phone,
+    businessName: distributor.businessName,
+    gstNumber: distributor.gstNumber,
+    panNumber: distributor.panNumber,
+    address: distributor.address,
+    city: distributor.city,
+    district: distributor.district,
+    state: distributor.state,
+    pincode: distributor.pincode,
+    inviteCode: distributor.inviteCode
   });
 });
 
@@ -389,8 +393,8 @@ router.put("/customers/:id", auth, requirePermission("customers"), async (req, r
     isActive,
     approvalStatus,
     kyc,
-    partnerInviteCode,
-    partnerUpdate,
+    distributorInviteCode,
+    distributorUpdate,
     deliverySettings
   } = req.body || {};
 
@@ -421,34 +425,45 @@ router.put("/customers/:id", auth, requirePermission("customers"), async (req, r
     });
   }
 
-  if (partnerInviteCode !== undefined) {
-    const code = String(partnerInviteCode).trim();
+  if (distributorInviteCode !== undefined) {
+    const code = String(distributorInviteCode).trim();
     if (code && !/^\d{4}$/.test(code)) {
-      return res.status(400).json({ error: "invalid_partner_invite_code" });
+      return res.status(400).json({ error: "invalid_distributor_invite_code" });
     }
     user.kyc = user.kyc || {};
-    user.kyc.partnerInviteCode = code;
+    user.kyc.distributorInviteCode = code;
+    if (code) {
+      const foundDist = await Distributor.findOne({ inviteCode: code });
+      if (!foundDist) {
+        return res.status(404).json({ error: "distributor_not_found" });
+      }
+      user.distributorId = foundDist._id;
+    } else {
+      user.distributorId = null;
+    }
   }
 
   await user.save();
 
-  let partner = null;
-  if (user.kyc?.partnerInviteCode) {
-    partner = await Partner.findOne({ inviteCode: user.kyc.partnerInviteCode });
-    if (partner && partnerUpdate && typeof partnerUpdate === 'object') {
-      const partnerFields = [
-        'name', 'email', 'phone', 'businessName', 'gstNumber', 'panNumber', 'address', 'city', 'district', 'state', 'pincode', 'bankAccount', 'inviteCode'
+  let distributor = null;
+  if (user.distributorId || user.kyc?.distributorInviteCode) {
+    distributor = user.distributorId
+      ? await Distributor.findById(user.distributorId)
+      : await Distributor.findOne({ inviteCode: user.kyc.distributorInviteCode });
+    if (distributor && distributorUpdate && typeof distributorUpdate === 'object') {
+      const distFields = [
+        'name', 'email', 'phone', 'businessName', 'gstNumber', 'panNumber', 'address', 'city', 'district', 'state', 'pincode', 'inviteCode'
       ];
-      partnerFields.forEach((field) => {
-        if (partnerUpdate[field] !== undefined) {
-          partner[field] = String(partnerUpdate[field]).trim();
+      distFields.forEach((field) => {
+        if (distributorUpdate[field] !== undefined) {
+          distributor[field] = String(distributorUpdate[field]).trim();
         }
       });
-      await partner.save();
+      await distributor.save();
     }
   }
 
-  res.json({ user, partner: partner ? partner.toObject() : null });
+  res.json({ user, distributor: distributor ? distributor.toObject() : null });
 });
 
 router.delete("/customers/:id", auth, requireRole("admin"), async (req, res) => {
@@ -541,18 +556,19 @@ router.get("/kyc/requests", auth, requirePermission("customers"), async (req, re
       .lean();
 
     const Order = (await import("../models/Order.js")).default;
-    const Partner = (await import("../models/Partner.js")).default;
 
     const enriched = await Promise.all(customers.map(async (c) => {
       const orderCount = await Order.countDocuments({ "customer.phone": c.phone });
-      let partner = null;
-      if (c.kyc?.partnerInviteCode) {
-        partner = await Partner.findOne({ inviteCode: c.kyc.partnerInviteCode }).select('name email phone inviteCode businessName').lean();
+      let distributor = null;
+      if (c.distributorId) {
+        distributor = await Distributor.findById(c.distributorId).select('name email phone inviteCode businessName').lean();
+      } else if (c.kyc?.distributorInviteCode) {
+        distributor = await Distributor.findOne({ inviteCode: c.kyc.distributorInviteCode }).select('name email phone inviteCode businessName').lean();
       }
       return {
         ...c,
         orderCount,
-        partner
+        distributor
       };
     }));
 
@@ -599,11 +615,11 @@ router.post("/customers/:id/approve", auth, requirePermission("customers"), asyn
         "https://click2kart.net";
       await sendEmail({
         to: updated.email,
-        subject: `Partner Account Approved - ${process.env.COMPANY_NAME || "Click2Kart"}`,
+        subject: `Retailer Account Approved - ${process.env.COMPANY_NAME || "Click2Kart"}`,
         html: `
           <div style="font-family: ui-sans-serif, system-ui; max-width: 560px; margin: auto; padding: 24px; border: 1px solid #eee; border-radius: 12px;">
             <h2 style="color:#059669;margin:0 0 12px;font-weight:800">Welcome, ${updated.name}!</h2>
-            <p style="color:#374151;line-height:1.6">Your partner account signup request has been approved by Click2Kart administration.</p>
+            <p style="color:#374151;line-height:1.6">Your retailer account signup request has been approved by Click2Kart administration.</p>
             <p style="color:#374151;line-height:1.6">Please sign in and complete your structured KYC verification to unlock ordering and wholesale billing.</p>
             <a href="${base}/verify-kyc" style="display:inline-block;margin-top:12px;padding:12px 20px;background:#7c3aed;color:#fff;text-decoration:none;border-radius:10px;font-weight:700">Complete KYC Verification</a>
             <p style="color:#6b7280;margin-top:24px;font-size:12px">&copy; ${new Date().getFullYear()} ${process.env.COMPANY_NAME || "Click2Kart"}</p>
@@ -643,11 +659,11 @@ router.post("/customers/:id/approve-kyc", auth, requirePermission("customers"), 
         "https://click2kart.net";
       await sendEmail({
         to: updated.email,
-        subject: `KYC & Partner Verified - ${process.env.COMPANY_NAME || "Click2Kart"}`,
+        subject: `KYC & Retailer Verified - ${process.env.COMPANY_NAME || "Click2Kart"}`,
         html: `
           <div style="font-family: ui-sans-serif, system-ui; max-width: 560px; margin: auto; padding: 24px; border: 1px solid #eee; border-radius: 12px;">
             <h2 style="color:#059669;margin:0 0 12px;font-weight:800">Congratulations, ${updated.name}!</h2>
-            <p style="color:#374151;line-height:1.6">Your KYC documents have been reviewed and approved by Click2Kart Compliance. Your partner account is now verified and active with full order access.</p>
+            <p style="color:#374151;line-height:1.6">Your KYC documents have been reviewed and approved by Click2Kart Compliance. Your retailer account is now verified and active with full order access.</p>
             <div style="background:#f8fafc;padding:16px;border-radius:8px;margin:16px 0;font-size:13px;color:#334155">
               <div><b>Business Name:</b> ${updated.kyc?.businessName || updated.name}</div>
               ${updated.kyc?.gstin ? `<div><b>GSTIN:</b> ${updated.kyc.gstin}</div>` : ''}

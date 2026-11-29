@@ -12,12 +12,20 @@ const cartItemSchema = new mongoose.Schema(
 
 const cartSchema = new mongoose.Schema(
   {
-    customer: { type: mongoose.Schema.Types.ObjectId, ref: "Customer", required: true, unique: true },
+    customer: { type: mongoose.Schema.Types.ObjectId, ref: "Customer", default: undefined },
+    distributor: { type: mongoose.Schema.Types.ObjectId, ref: "Distributor", default: undefined },
     items: { type: [cartItemSchema], default: [] }
   },
   { timestamps: true }
 );
 
-cartSchema.index({ customer: 1 }, { unique: true });
+cartSchema.index(
+  { customer: 1 },
+  { unique: true, partialFilterExpression: { customer: { $exists: true, $type: "objectId" } } }
+);
+cartSchema.index(
+  { distributor: 1 },
+  { unique: true, partialFilterExpression: { distributor: { $exists: true, $type: "objectId" } } }
+);
 
 export default mongoose.models.Cart || mongoose.model("Cart", cartSchema);

@@ -3,7 +3,7 @@ import jwt from "jsonwebtoken";
 import Admin from "../models/Admin.js";
 import Customer from "../models/Customer.js";
 import OTP from "../models/OTP.js";
-import Partner from "../models/Partner.js";
+import Distributor from "../models/Distributor.js";
 import { sendOTP, sendEmail } from "../lib/mailer.js";
 import { rateLimit } from "../middleware/rateLimit.js";
 
@@ -63,11 +63,11 @@ router.post("/customer/signup", rateLimit("customer-signup", 3, 600), async (req
   const exists = await Customer.findOne({ $or: [{ email: email.toLowerCase() }, { phone }] });
   if (exists) return res.status(400).json({ error: "user_already_exists" });
 
-  // Validate invite code if provided
-  let partner = null;
+  // Validate distributor invite code if provided
+  let distributor = null;
   if (inviteCode && inviteCode.trim()) {
-    partner = await Partner.findOne({ inviteCode: inviteCode.trim(), isActive: true, isVerified: true });
-    if (!partner) {
+    distributor = await Distributor.findOne({ inviteCode: inviteCode.trim(), isActive: true, isVerified: true });
+    if (!distributor) {
       return res.status(400).json({ error: "invalid_invite_code" });
     }
   }
@@ -99,10 +99,10 @@ router.post("/customer/verify-otp", async (req, res) => {
 
   const { name, phone, password, inviteCode } = record.metadata;
   
-  // Find partner by invite code again
-  let partner = null;
+  // Find distributor by invite code again
+  let distributor = null;
   if (inviteCode && inviteCode.trim()) {
-    partner = await Partner.findOne({ inviteCode: inviteCode.trim(), isActive: true, isVerified: true });
+    distributor = await Distributor.findOne({ inviteCode: inviteCode.trim(), isActive: true, isVerified: true });
   }
   
   const customer = await Customer.create({
@@ -114,11 +114,11 @@ router.post("/customer/verify-otp", async (req, res) => {
     isActive: true,
     approvalStatus: 'pending',
     kyc: { 
-      partnerInviteCode: inviteCode || "",
+      distributorInviteCode: inviteCode || "",
       status: 'NOT_SUBMITTED',
       isLocked: false
     },
-    partnerId: partner ? partner._id : null
+    distributorId: distributor ? distributor._id : null
   });
 
   await OTP.deleteOne({ _id: record._id });
@@ -140,13 +140,13 @@ router.post("/customer/verify-otp", async (req, res) => {
               <li><b>Phone:</b> ${customer.phone}</li>
               <li><b>Signup Date:</b> ${new Date(customer.createdAt).toLocaleString('en-IN')}</li>
             </ul>
-            ${partner ? `
-              <h3 style="color:#111827;margin:16px 0 8px;font-weight:700">Partner Details</h3>
+            ${distributor ? `
+              <h3 style="color:#111827;margin:16px 0 8px;font-weight:700">Distributor Details</h3>
               <ul style="color:#111827;line-height:1.8;padding-left:18px">
-                <li><b>Partner Name:</b> ${partner.name || "-"}</li>
-                <li><b>Partner Email:</b> ${partner.email || "-"}</li>
-                <li><b>Partner Phone:</b> ${partner.phone || "-"}</li>
-                <li><b>Partner Invite Code:</b> ${partner.inviteCode}</li>
+                <li><b>Distributor Name:</b> ${distributor.name || "-"}</li>
+                <li><b>Distributor Email:</b> ${distributor.email || "-"}</li>
+                <li><b>Distributor Phone:</b> ${distributor.phone || "-"}</li>
+                <li><b>Distributor Invite Code:</b> ${distributor.inviteCode}</li>
               </ul>
             ` : ''}
           </div>

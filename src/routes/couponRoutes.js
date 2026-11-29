@@ -3,7 +3,6 @@ import mongoose from "mongoose";
 import Coupon from "../models/Coupon.js";
 import Admin from "../models/Admin.js";
 import { auth, requireRole } from "../middleware/auth.js";
-import { sendPartnerCoupon } from "../lib/mailer.js";
 
 const router = express.Router();
 
@@ -11,24 +10,11 @@ const toUpper = (s) => (s || "").toString().trim().toUpperCase();
 
 router.post("/", auth, requireRole("admin"), async (req, res) => {
   const code = toUpper(req.body?.code);
-  const { type, value, minAmount, minOrderValue, maxDiscount, expiryDate, usageLimit, partnerId, partnerName, partnerEmail, partnerPhone, partnerCommissionPercent, maxTotalSales, isActive, password } = req.body || {};
+  const { type, value, minAmount, minOrderValue, maxDiscount, expiryDate, usageLimit, maxTotalSales, isActive } = req.body || {};
   if (!code || !type || value == null || !expiryDate) return res.status(400).json({ error: "missing_fields" });
   const exists = await Coupon.findOne({ code });
   if (exists) return res.status(409).json({ error: "duplicate_code" });
-  let partnerRef = undefined;
-  let partner = null;
-  let pName = partnerName || "";
-  let pEmail = partnerEmail || "";
-  let pPhone = partnerPhone || "";
-  if (partnerId) {
-    if (!mongoose.isValidObjectId(partnerId)) return res.status(400).json({ error: "invalid_partner" });
-    partner = await (await import("../models/Partner.js")).default.findById(partnerId);
-    if (!partner) return res.status(404).json({ error: "partner_not_found" });
-    partnerRef = partner._id;
-    if (!pName) pName = partner.name || "";
-    if (!pEmail) pEmail = partner.email || "";
-    if (!pPhone) pPhone = partner.phone || "";
-  }
+
   const doc = await Coupon.create({
     code,
     type,
@@ -38,33 +24,10 @@ router.post("/", auth, requireRole("admin"), async (req, res) => {
     maxDiscount: Number(maxDiscount || 0),
     expiryDate: new Date(expiryDate),
     usageLimit: Number(usageLimit || 0),
-    partner: partnerRef,
-    partnerName: pName,
-    partnerEmail: pEmail,
-    partnerPhone: pPhone,
-    partnerCommissionPercent: Number(partnerCommissionPercent || 0),
     maxTotalSales: Number(maxTotalSales || 0),
-    password: password ? String(password).trim() : undefined,
-    isActive: isActive === false ? false : true,
-    isPremium: !!(partnerRef || pName || pEmail) // Premium if partner is assigned
+    isActive: isActive === false ? false : true
   });
-  
-  // Send email to partner if partner assigned
-  if (partner) {
-    try {
-      await sendPartnerCoupon(partner, doc);
-    } catch (emailErr) {
-      console.error("Failed to send coupon email:", emailErr);
-    }
-  } else if (pEmail) {
-    // If no partnerId but we have partnerEmail, send email too
-    try {
-      await sendPartnerCoupon({ name: pName, email: pEmail }, doc);
-    } catch (emailErr) {
-      console.error("Failed to send coupon email:", emailErr);
-    }
-  }
-  
+
   res.status(201).json(doc);
 });
 
@@ -91,66 +54,23 @@ router.put("/:id", auth, requireRole("admin"), async (req, res) => {
   if (req.body?.expiryDate) payload.expiryDate = new Date(req.body.expiryDate);
   if (req.body?.usageLimit != null) payload.usageLimit = Number(req.body.usageLimit);
   if (req.body?.isActive != null) payload.isActive = !!req.body.isActive;
-  if (req.body?.partnerName != null) payload.partnerName = req.body.partnerName;
-  if (req.body?.partnerEmail != null) payload.partnerEmail = req.body.partnerEmail;
-  if (req.body?.partnerPhone != null) payload.partnerPhone = req.body.partnerPhone;
-  if (req.body?.partnerCommissionPercent != null) payload.partnerCommissionPercent = Number(req.body.partnerCommissionPercent);
   if (req.body?.maxTotalSales != null) payload.maxTotalSales = Number(req.body.maxTotalSales);
-  if (req.body?.password !== undefined) payload.password = req.body.password ? String(req.body.password).trim() : undefined;
-  
-  let partnerToEmail = null;
-  
-  if (req.body?.partnerId !== undefined) {
-    if (req.body.partnerId === "") {
-      payload.partner = null;
-      payload.partnerName = "";
-      payload.partnerEmail = "";
-      payload.partnerPhone = "";
-    } else {
-      if (!mongoose.isValidObjectId(req.body.partnerId)) return res.status(400).json({ error: "invalid_partner" });
-      const partner = await (await import("../models/Partner.js")).default.findById(req.body.partnerId);
-      if (!partner) return res.status(404).json({ error: "partner_not_found" });
-      payload.partner = partner._id;
-      payload.partnerName = partner.name || "";
-      payload.partnerEmail = partner.email || "";
-      payload.partnerPhone = partner.phone || "";
-      partnerToEmail = partner;
-    }
-  }
-  
+
   if (payload.code) {
     const dup = await Coupon.findOne({ code: payload.code, _id: { $ne: req.params.id } });
     if (dup) return res.status(409).json({ error: "duplicate_code" });
   }
-  
-  // Set isPremium based on partner data
-  const hasPartner = !!(payload.partner || payload.partnerName || payload.partnerEmail);
-  const updated = await Coupon.findByIdAndUpdate(
-    req.params.id,
-    { ...payload, isPremium: hasPartner },
-    { new: true }
-  );
+
+  const updated = await Coupon.findByIdAndUpdate(req.params.id, payload, { new: true });
   if (!updated) return res.status(404).json({ error: "not_found" });
-  
-  // Send email if partner was just added/updated
-  if (partnerToEmail) {
-    try {
-      await sendPartnerCoupon(partnerToEmail, updated);
-    } catch (emailErr) {
-      console.error("Failed to send coupon email:", emailErr);
-    }
-  } else if (payload.partnerEmail) {
-    try {
-      await sendPartnerCoupon({ name: payload.partnerName, email: payload.partnerEmail }, updated);
-    } catch (emailErr) {
-      console.error("Failed to send coupon email:", emailErr);
-    }
-  }
-  
+
   res.json(updated);
 });
 
 router.post("/validate", auth, async (req, res) => {
+  if (req.user?.role === "distributor") {
+    return res.status(403).json({ error: "coupons_not_applicable_for_distributors" });
+  }
   const code = toUpper(req.body.code);
   const amount = Number(req.body.amount || 0);
   if (!code) return res.status(400).json({ error: "missing_code" });
@@ -187,57 +107,33 @@ router.post("/validate", auth, async (req, res) => {
   });
 });
 
-// Verify deletion password before coupon deletion
-
 router.delete("/:id", auth, requireRole("admin"), async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: "invalid_id" });
-  
-  // Verify deletion password
+
   const { password } = req.body;
   if (!password) {
     return res.status(400).json({ error: "Deletion password required" });
   }
-  
+
   const admin = await Admin.findById(req.user.id);
   if (!admin) return res.status(404).json({ error: "Admin not found" });
-  
+
   const isValid = await admin.compareDeletionPassword(password);
   if (!isValid) {
     return res.status(401).json({ error: "Invalid deletion password" });
   }
-  
+
   const coupon = await Coupon.findById(req.params.id);
   if (!coupon) return res.status(404).json({ error: "not_found" });
 
   if (coupon.isActive) {
-    // If active, just disable it first
     coupon.isActive = false;
     await coupon.save();
     return res.json({ success: true, message: "disabled", doc: coupon });
   } else {
-    // If already inactive, delete permanently
     await Coupon.findByIdAndDelete(req.params.id);
     return res.json({ success: true, message: "deleted" });
   }
 });
 
-router.post("/validate", async (req, res) => {
-  const code = toUpper(req.body?.code);
-  const amount = Number(req.body?.amount);
-  if (!code || !Number.isFinite(amount) || amount < 0) return res.status(400).json({ error: "invalid_input" });
-  const now = new Date();
-  const c = await Coupon.findOne({ code });
-  if (!c || !c.isActive) return res.status(404).json({ valid: false, reason: "inactive" });
-  if (c.expiryDate && c.expiryDate < now) return res.status(400).json({ valid: false, reason: "expired" });
-  if (c.usageLimit > 0 && c.usedCount >= c.usageLimit) return res.status(400).json({ valid: false, reason: "limit_reached" });
-  if (amount < (c.minAmount || 0)) return res.status(400).json({ valid: false, reason: "below_min_amount" });
-  let discount = 0;
-  if (c.type === "PERCENT") discount = (amount * c.value) / 100;
-  if (c.type === "FLAT") discount = c.value;
-  if (discount > amount) discount = amount;
-  const payable = Number((amount - discount).toFixed(2));
-  res.json({ valid: true, code, discount: Number(discount.toFixed(2)), payable });
-});
-
 export default router;
-

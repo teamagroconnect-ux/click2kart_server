@@ -5,18 +5,18 @@ const generateInviteCode = () => {
   return Math.floor(1000 + Math.random() * 9000).toString();
 };
 
-const partnerSchema = new mongoose.Schema(
+const distributorSchema = new mongoose.Schema(
   {
     name: { type: String, required: true, trim: true },
-    email: { type: String, default: '', trim: true, unique: true, lowercase: true },
-    phone: { type: String, default: '', trim: true },
-    whatsappNumber: { type: String, default: '', trim: true },
+    email: { type: String, default: "", trim: true, unique: true, lowercase: true },
+    phone: { type: String, default: "", trim: true },
+    whatsappNumber: { type: String, default: "", trim: true },
     password: { type: String, trim: true },
     otp: { type: String },
     otpExpiry: { type: Date },
     isActive: { type: Boolean, default: false },
     isVerified: { type: Boolean, default: false },
-    inviteCode: { type: String, trim: true, unique: true },
+    inviteCode: { type: String, trim: true, unique: true, sparse: true },
     businessName: { type: String, trim: true },
     gstNumber: { type: String, trim: true, uppercase: true },
     panNumber: { type: String, trim: true, uppercase: true },
@@ -42,20 +42,20 @@ const partnerSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
-partnerSchema.index({ email: 1 }, { sparse: true });
+distributorSchema.index({ email: 1 }, { sparse: true });
 
-partnerSchema.pre("save", async function (next) {
+distributorSchema.pre("save", async function (next) {
   if (this.isActive && !this.inviteCode) {
     let code;
     let isUnique = false;
     while (!isUnique) {
       code = generateInviteCode();
-      const existing = await mongoose.models.Partner?.findOne({ inviteCode: code });
+      const existing = await mongoose.models.Distributor?.findOne({ inviteCode: code });
       if (!existing) isUnique = true;
     }
     this.inviteCode = code;
   }
-  
+
   if (!this.isModified("password")) return next();
   if (!this.password) return next();
   const salt = await bcrypt.genSalt(10);
@@ -63,9 +63,8 @@ partnerSchema.pre("save", async function (next) {
   next();
 });
 
-partnerSchema.methods.comparePassword = function (candidate) {
+distributorSchema.methods.comparePassword = function (candidate) {
   return bcrypt.compare(candidate, this.password);
 };
 
-export default mongoose.models.Partner || mongoose.model("Partner", partnerSchema);
-
+export default mongoose.models.Distributor || mongoose.model("Distributor", distributorSchema);

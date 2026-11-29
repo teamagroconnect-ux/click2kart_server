@@ -24,10 +24,6 @@ router.post("/", auth, requireRole("admin"), async (req, res) => {
       couponCode
     });
     const populated = await Bill.findById(billDoc._id).populate("customer");
-    
-    // Clear all partner summaries as a new bill might affect them
-    await delCache("partner:summary:*");
-    
     res.status(201).json(populated);
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -62,11 +58,15 @@ router.get("/:id/pdf", auth, async (req, res) => {
   if (!bill) return res.status(404).json({ error: "not_found" });
   if (req.user.role !== "admin") {
     const custId = bill.customer?._id || bill.customer;
-    if (String(custId) !== String(req.user.id)) {
+    const distId = bill.distributor?._id || bill.distributor;
+    const isOwner =
+      (custId && String(custId) === String(req.user.id)) ||
+      (req.user.role === "distributor" && distId && String(distId) === String(req.user.id));
+    if (!isOwner) {
       return res.status(403).json({ error: "forbidden" });
     }
   }
-  streamInvoicePDF(res, bill, bill.customer);
+  streamInvoicePDF(res, bill, bill.customer || bill.customerDetails);
 });
 
 router.get("/:id/html", auth, async (req, res) => {
@@ -75,12 +75,16 @@ router.get("/:id/html", auth, async (req, res) => {
   if (!bill) return res.status(404).json({ error: "not_found" });
   if (req.user.role !== "admin") {
     const custId = bill.customer?._id || bill.customer;
-    if (String(custId) !== String(req.user.id)) {
+    const distId = bill.distributor?._id || bill.distributor;
+    const isOwner =
+      (custId && String(custId) === String(req.user.id)) ||
+      (req.user.role === "distributor" && distId && String(distId) === String(req.user.id));
+    if (!isOwner) {
       return res.status(403).json({ error: "forbidden" });
     }
   }
   const order = await Order.findOne({ billId: bill._id }).lean();
-  const html = renderInvoiceHTML(bill.toObject(), bill.customer?.toObject(), order);
+  const html = renderInvoiceHTML(bill.toObject(), bill.customer?.toObject() || bill.customerDetails, order);
   res.setHeader("Content-Type", "text/html; charset=utf-8");
   res.send(html);
 });

@@ -2,6 +2,10 @@ import Product from "../models/Product.js";
 import StockTxn from "../models/StockTxn.js";
 import AuditLog from "../models/AuditLog.js";
 import { bumpCacheVersion } from "../lib/redis.js";
+import {
+  deductDistributorInventoryForOrder,
+  restoreDistributorInventoryForOrder
+} from "./distributorInventory.service.js";
 
 /**
  * Deducts inventory when an order is confirmed or placed.
@@ -19,6 +23,10 @@ export async function deductInventoryForOrder(order, actor = {}) {
   // Prevent duplicate deductions
   if (order.stockDeducted) {
     return { success: true, alreadyDeducted: true };
+  }
+
+  if (order.fulfillmentType === "DISTRIBUTOR" && order.assignedDistributor) {
+    return deductDistributorInventoryForOrder(order, actor);
   }
 
   const orderShortId = order._id.toString().slice(-6).toUpperCase();
@@ -124,6 +132,10 @@ export async function restoreInventoryForOrder(order, actor = {}, reason = "") {
   // Prevent duplicate stock reversals
   if (order.stockRestored) {
     return { success: true, alreadyRestored: true };
+  }
+
+  if (order.fulfillmentType === "DISTRIBUTOR" && order.assignedDistributor) {
+    return restoreDistributorInventoryForOrder(order, actor, reason);
   }
 
   const orderShortId = order._id.toString().slice(-6).toUpperCase();

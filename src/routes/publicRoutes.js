@@ -3,20 +3,18 @@ import mongoose from "mongoose";
 import jwt from "jsonwebtoken";
 import Category from "../models/Category.js";
 import Brand from "../models/Brand.js";
-import Coupon from "../models/Coupon.js";
-import Bill from "../models/Bill.js";
-import PartnerPayout from "../models/PartnerPayout.js";
-import Partner from "../models/Partner.js";
+import Distributor from "../models/Distributor.js";
+import DistributorInventory from "../models/DistributorInventory.js";
 import Customer from "../models/Customer.js";
+import Order from "../models/Order.js";
 import OTP from "../models/OTP.js";
 import Settings from "../models/Settings.js";
 import { sendOTP, sendEmail } from "../lib/mailer.js";
-import { getOrSetCache, getCacheVersion, bumpCacheVersion } from "../lib/redis.js";
+import { getOrSetCache } from "../lib/redis.js";
 import { rateLimit } from "../middleware/rateLimit.js";
+import { auth } from "../middleware/auth.js";
 
 const router = express.Router();
-
-const toUpper = (s) => (s || "").toString().trim().toUpperCase();
 
 const validateEmailFormat = (email) => {
   return String(email)
@@ -26,102 +24,61 @@ const validateEmailFormat = (email) => {
     );
 };
 
-async function computeSummaryForPartner(partner) {
-  // Find all coupons linked by partner's email OR name
-  const coupons = await Coupon.find({ 
-    $or: [
-      { partnerEmail: partner.email },
-      { partner: partner._id },
-      { partnerName: partner.name }
-    ],
-    isActive: true 
-  });
-  const allCodes = coupons.map(c => c.code);
-  
-  const bills = await Bill.find({ couponCode: { $in: allCodes } }).sort({ createdAt: -1 });
-  
-  const totalSales = bills.reduce((sum, b) => sum + (b.payable || 0), 0);
-  
-  // Safe bills list for partner (only masked phone and amount)
-  const safeBills = bills.map(b => ({
-    createdAt: b.createdAt,
-    customerPhone: b.customerPhone ? b.customerPhone.slice(0, 2) + "****" + b.customerPhone.slice(-4) : "****",
-    payable: b.payable,
-    couponCode: b.couponCode
-  }));
+async function computeSummaryForDistributor(distributor) {
+  const [inventoryDocs, routedOrders, purchaseOrders] = await Promise.all([
+    DistributorInventory.find({ distributor: distributor._id }).lean(),
+    Order.find({ assignedDistributor: distributor._id, orderSource: "RETAILER" }).sort({ createdAt: -1 }).lean(),
+    Order.find({ "distributorBuyer.id": distributor._id, orderSource: "DISTRIBUTOR" }).sort({ createdAt: -1 }).lean()
+  ]);
 
-  const payouts = await PartnerPayout.find({ couponCode: { $in: allCodes } }).sort({ createdAt: -1 });
-  const totalPaid = payouts.reduce((sum, p) => sum + (p.amount || 0), 0);
-
-  // Aggregated commission calculation
-  let totalCommission = 0;
-  for (const c of coupons) {
-    const couponSales = bills.filter(b => b.couponCode === c.code).reduce((sum, b) => sum + (b.payable || 0), 0);
-    totalCommission += (couponSales * (Number(c.partnerCommissionPercent) || 0)) / 100;
-  }
-
-  const balance = totalCommission - totalPaid;
-
-  const couponStats = coupons.map(c => {
-    const couponBills = bills.filter(b => b.couponCode === c.code);
-    const sales = couponBills.reduce((sum, b) => sum + (b.payable || 0), 0);
-    const commission = (sales * (Number(c.partnerCommissionPercent) || 0)) / 100;
-    return {
-      code: c.code,
-      sales,
-      commission,
-      commissionPercent: c.partnerCommissionPercent
-    };
-  });
+  const activeRouted = routedOrders.filter((o) => o.status !== "CANCELLED" && o.status !== "RETURNED");
+  const totalSales = activeRouted.reduce((sum, o) => sum + Number(o.totalEstimate || 0), 0);
+  const totalMargin = activeRouted.reduce((sum, o) => sum + Number(o.distributorFinancials?.distributorMargin || 0), 0);
+  const totalInventoryUnits = inventoryDocs.reduce((sum, inv) => sum + Number(inv.stock || 0), 0);
+  const totalInventorySkus = inventoryDocs.filter((inv) => Number(inv.stock || 0) > 0).length;
 
   return {
-    partnerName: partner.name,
-    partnerEmail: partner.email,
-    partnerPhone: partner.phone,
+    distributorName: distributor.name,
+    distributorEmail: distributor.email,
+    distributorPhone: distributor.phone,
     totalSales,
-    totalCommission,
-    totalPaid,
-    balance,
-    coupons: couponStats,
-    payouts,
-    bills: safeBills
+    totalMargin,
+    totalInventoryUnits,
+    totalInventorySkus,
+    routedOrdersCount: routedOrders.length,
+    purchaseOrdersCount: purchaseOrders.length
   };
 }
 
-// Public: Validate partner invite code
+// Public: Validate distributor invite code
 router.get("/validate-invite-code", async (req, res) => {
   const { code } = req.query;
   if (!code || !String(code).trim()) {
     return res.status(400).json({ error: "missing_code" });
   }
-  
+
   const trimmedCode = String(code).trim();
-  
-  console.log("Validating invite code:", trimmedCode);
-  
-  const partner = await Partner.findOne({ 
-    inviteCode: trimmedCode, 
-    isActive: true, 
-    isVerified: true 
+  const distributor = await Distributor.findOne({
+    inviteCode: trimmedCode,
+    isActive: true,
+    isVerified: true
   }).select("name businessName inviteCode isActive isVerified");
-  
-  console.log("Found partner:", partner);
-  
-  if (!partner) {
+
+  if (!distributor) {
     return res.status(404).json({ error: "invalid_code" });
   }
-  
+
   res.json({
     valid: true,
-    partnerName: partner.name,
-    businessName: partner.businessName
+    distributorName: distributor.name,
+    businessName: distributor.businessName
   });
 });
 
 router.get("/categories", async (req, res) => {
   const items = await getOrSetCache("categories:all", async () => {
     return await Category.find({ isActive: true }).sort({ name: 1 }).select({ name: 1, description: 1 });
-  }, 86400); // 24 hours
+  }, 86400);
   res.json(items);
 });
 
@@ -132,139 +89,119 @@ router.get("/brands", async (req, res) => {
   if (active === "false") filter.isActive = false;
   const items = await getOrSetCache(`brands:all:${active || "all"}`, async () => {
     return await Brand.find(filter).sort({ name: 1 });
-  }, 86400); // 24 hours
+  }, 86400);
   res.json(items);
 });
 
-// Public: Get partner details by ID for verification
-router.get("/partner/:id", async (req, res) => {
+// Public: Get distributor details by ID for verification
+router.get("/distributor/:id", async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) {
     return res.status(400).json({ error: "invalid_id" });
   }
-  const partner = await Partner.findById(req.params.id).select({
-    // Don't send sensitive data
+  const distributor = await Distributor.findById(req.params.id).select({
     password: 0,
     otp: 0,
     otpExpiry: 0,
     bankAccount: 0
   });
-  if (!partner) {
-    return res.status(404).json({ error: "partner_not_found" });
+  if (!distributor) {
+    return res.status(404).json({ error: "distributor_not_found" });
   }
-  res.json(partner);
+  res.json(distributor);
 });
 
-// Send OTP for Partner Login (via Email)
-router.post("/partner/send-otp", rateLimit("partner-send-otp", 3, 600), async (req, res) => {
+// Send OTP for Distributor Login (via Email)
+router.post("/distributor/send-otp", rateLimit("distributor-send-otp", 3, 600), async (req, res) => {
   const email = String(req.body.email || "").toLowerCase().trim();
   if (!email || !validateEmailFormat(email)) return res.status(400).json({ error: "invalid_email_format" });
 
-  const partner = await Partner.findOne({ email, isActive: true });
-  if (!partner) return res.status(404).json({ error: "partner_not_found" });
+  const distributor = await Distributor.findOne({ email, isActive: true });
+  if (!distributor) return res.status(404).json({ error: "distributor_not_found" });
 
   const otp = Math.floor(1000 + Math.random() * 9000).toString();
-  partner.otp = otp;
-  partner.otpExpiry = new Date(Date.now() + 10 * 60 * 1000); // 10 mins
-  await partner.save();
+  distributor.otp = otp;
+  distributor.otpExpiry = new Date(Date.now() + 10 * 60 * 1000);
+  await distributor.save();
 
   try {
-    await sendOTP(partner.email, otp, "PARTNER_LOGIN");
-    res.json({ sent: true, email: partner.email });
+    await sendOTP(distributor.email, otp, "DISTRIBUTOR_LOGIN");
+    res.json({ sent: true, email: distributor.email });
   } catch (err) {
-    console.error("Failed to send partner OTP:", err);
+    console.error("Failed to send distributor OTP:", err);
     res.status(500).json({ error: "failed_to_send_otp" });
   }
 });
 
-// Partner Login (via Email + Password/OTP)
-router.post("/partner/login", rateLimit("partner-login", 10, 600), async (req, res) => {
+// Distributor Login (via Email + Password/OTP)
+router.post("/distributor/login", rateLimit("distributor-login", 10, 600), async (req, res) => {
   const email = String(req.body.email || "").toLowerCase().trim();
   const { password, otp } = req.body || {};
-  
+
   if (!email) return res.status(400).json({ error: "missing_email" });
   if (!password && !otp) return res.status(400).json({ error: "missing_credentials" });
 
-  const partner = await Partner.findOne({ email, isActive: true });
-  if (!partner) return res.status(404).json({ error: "not_found" });
-  
+  const distributor = await Distributor.findOne({ email, isActive: true });
+  if (!distributor) return res.status(404).json({ error: "not_found" });
+
   if (password) {
-    if (!partner.password) {
+    if (!distributor.password) {
       return res.status(401).json({ error: "no_password_set" });
     }
-    const isValid = await partner.comparePassword(password);
+    const isValid = await distributor.comparePassword(password);
     if (!isValid) {
       return res.status(401).json({ error: "invalid_password" });
     }
   } else if (otp) {
-    if (!partner.otp || partner.otp !== otp || new Date() > partner.otpExpiry) {
+    if (!distributor.otp || distributor.otp !== otp || new Date() > distributor.otpExpiry) {
       return res.status(401).json({ error: "invalid_otp" });
     }
-    // Clear OTP after use
-    partner.otp = undefined;
-    partner.otpExpiry = undefined;
-    await partner.save();
+    distributor.otp = undefined;
+    distributor.otpExpiry = undefined;
+    await distributor.save();
   }
-  
+
   const token = jwt.sign(
-    { id: partner._id.toString(), role: "partner", email: partner.email },
+    { id: distributor._id.toString(), role: "distributor", email: distributor.email },
     process.env.JWT_SECRET,
     { expiresIn: "30d" }
   );
-  
-  const summary = await computeSummaryForPartner(partner);
-  const safePayouts = summary.payouts.map((p) => ({
-    createdAt: p.createdAt,
-    amount: p.amount,
-    method: p.method,
-    utr: p.utr,
-    razorpayPaymentId: p.razorpayPaymentId,
-    notes: p.notes,
-    couponCode: p.couponCode
-  }));
-  
+
+  const summary = await computeSummaryForDistributor(distributor);
   res.json({
     token,
-    partnerName: summary.partnerName,
-    partnerEmail: summary.partnerEmail,
-    partnerPhone: summary.partnerPhone,
-    totalSales: summary.totalSales,
-    totalCommission: summary.totalCommission,
-    totalPaid: summary.totalPaid,
-    balance: summary.balance,
-    coupons: summary.coupons,
-    payouts: safePayouts,
-    bills: summary.bills
+    ...summary
   });
 });
 
-// Partner Signup Step 1 - Send OTP
-router.post("/partner/signup", rateLimit("partner-signup", 3, 600), async (req, res) => {
+// Distributor Signup Step 1 - Send OTP
+router.post("/distributor/signup", rateLimit("distributor-signup", 3, 600), async (req, res) => {
   const { name, email, phone, businessName, gstNumber, panNumber, address, city, state, district, pincode, password } = req.body;
-  
+
   if (!name || !email || !phone || !password) {
     return res.status(400).json({ error: "missing_required_fields" });
   }
-  
+
   if (!validateEmailFormat(email)) {
     return res.status(400).json({ error: "invalid_email_format" });
   }
-  
-  const existingPartner = await Partner.findOne({ email });
-  if (existingPartner) {
+
+  const normalizedEmail = email.toLowerCase().trim();
+  const existingDistributor = await Distributor.findOne({ email: normalizedEmail });
+  if (existingDistributor) {
     return res.status(400).json({ error: "email_already_registered" });
   }
-  
+
   const otp = Math.floor(1000 + Math.random() * 9000).toString();
-  const expiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 mins
-  
+  const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+
   await OTP.findOneAndUpdate(
-    { email, purpose: "PARTNER_SIGNUP" },
+    { email: normalizedEmail, purpose: "DISTRIBUTOR_SIGNUP" },
     {
       otp,
       expiresAt,
       metadata: {
         name,
-        email,
+        email: normalizedEmail,
         phone,
         businessName,
         gstNumber,
@@ -279,38 +216,38 @@ router.post("/partner/signup", rateLimit("partner-signup", 3, 600), async (req, 
     },
     { upsert: true }
   );
-  
+
   try {
-    await sendOTP(email, otp, "PARTNER_SIGNUP");
+    await sendOTP(normalizedEmail, otp, "DISTRIBUTOR_SIGNUP");
     res.json({ message: "otp_sent" });
   } catch (err) {
-    console.error("Failed to send partner signup OTP:", err);
+    console.error("Failed to send distributor signup OTP:", err);
     res.status(500).json({ error: "failed_to_send_otp" });
   }
 });
 
-// Partner Signup Step 2 - Verify OTP & Create Account
-router.post("/partner/verify-otp", async (req, res) => {
+// Distributor Signup Step 2 - Verify OTP & Create Account
+router.post("/distributor/verify-otp", async (req, res) => {
   const { email, otp } = req.body;
-  
+
   if (!email || !otp) {
     return res.status(400).json({ error: "missing_fields" });
   }
-  
+
+  const normalizedEmail = email.toLowerCase().trim();
   const record = await OTP.findOne({
-    email: email.toLowerCase(),
+    email: normalizedEmail,
     otp,
-    purpose: "PARTNER_SIGNUP"
+    purpose: "DISTRIBUTOR_SIGNUP"
   });
-  
+
   if (!record) {
     return res.status(400).json({ error: "invalid_otp" });
   }
-  
+
   const data = record.metadata;
-  
-  // Create partner account
-  const partner = await Partner.create({
+
+  await Distributor.create({
     name: data.name,
     email: data.email.toLowerCase(),
     phone: data.phone,
@@ -326,30 +263,28 @@ router.post("/partner/verify-otp", async (req, res) => {
     isVerified: true,
     isActive: false // Needs admin approval
   });
-  
-  // Delete used OTP
+
   await OTP.deleteOne({ _id: record._id });
-  
-  // Send notification to admin
+
   try {
-    const adminEmail = "srinivastechnoservices@gmail.com";
+    const adminEmail = process.env.ADMIN_NOTIFY_EMAIL || process.env.ADMIN_EMAIL || "srinivastechnoservices@gmail.com";
     if (adminEmail) {
       await sendEmail({
         to: adminEmail,
-        subject: `New Partner Application - ${process.env.COMPANY_NAME || "Click2Kart"}`,
+        subject: `New Distributor Application - ${process.env.COMPANY_NAME || "Click2Kart"}`,
         html: `
           <div style="font-family: system-ui; max-width: 600px; margin: auto; padding: 24px; border: 1px solid #eee; border-radius: 12px;">
-            <h2 style="color:#111; margin:0 0 12px; font-weight:800;">New Partner Application</h2>
-            <p style="color:#4b5563; line-height:1.6;">A new partner has applied and verified their email!</p>
-            <h3 style="color:#111; margin:16px 0 8px; font-weight:700;">Partner Details</h3>
+            <h2 style="color:#111; margin:0 0 12px; font-weight:800;">New Distributor Application</h2>
+            <p style="color:#4b5563; line-height:1.6;">A new distributor has applied and verified their email!</p>
+            <h3 style="color:#111; margin:16px 0 8px; font-weight:700;">Distributor Details</h3>
             <ul style="color:#111; line-height:1.8; padding-left:18px">
               <li><strong>Name:</strong> ${data.name}</li>
               <li><strong>Email:</strong> ${data.email}</li>
               <li><strong>Phone:</strong> ${data.phone}</li>
-              <li><strong>Business:</strong> ${data.businessName || '-'}</li>
-              <li><strong>GST:</strong> ${data.gstNumber || '-'}</li>
-              <li><strong>PAN:</strong> ${data.panNumber || '-'}</li>
-              <li><strong>Address:</strong> ${data.address ? `${data.address}, ${data.city || ''}, ${data.state || ''} - ${data.pincode || ''}` : '-'}</li>
+              <li><strong>Business:</strong> ${data.businessName || "-"}</li>
+              <li><strong>GST:</strong> ${data.gstNumber || "-"}</li>
+              <li><strong>PAN:</strong> ${data.panNumber || "-"}</li>
+              <li><strong>Address:</strong> ${data.address ? `${data.address}, ${data.city || ""}, ${data.state || ""} - ${data.pincode || ""}` : "-"}</li>
             </ul>
             <p style="color:#6b7280; margin-top:16px; font-size:14px;">Please login to admin panel to review and approve this application.</p>
           </div>
@@ -357,54 +292,42 @@ router.post("/partner/verify-otp", async (req, res) => {
       });
     }
   } catch (err) {
-    console.error("Failed to send admin notification for partner signup:", err);
+    console.error("Failed to send admin notification for distributor signup:", err);
   }
-  
+
   res.json({ message: "application_submitted" });
 });
 
-router.get("/partner/me", (await import("../middleware/auth.js")).auth, async (req, res) => {
-  if (req.user.role !== 'partner') return res.status(403).json({ error: 'forbidden' });
-  const partner = await Partner.findById(req.user.id).lean();
-  if (!partner) return res.status(404).json({ error: "not_found" });
-  
-  // Find referred businesses (customers with partnerId or kyc.partnerInviteCode)
-  const referredBusinesses = await Customer.find({ 
+router.get("/distributor/me", auth, async (req, res) => {
+  if (req.user.role !== "distributor") return res.status(403).json({ error: "forbidden" });
+  const distributor = await Distributor.findById(req.user.id).select("-password -otp -otpExpiry").lean();
+  if (!distributor) return res.status(404).json({ error: "not_found" });
+
+  const referredBusinesses = await Customer.find({
     $or: [
-      { partnerId: partner._id },
-      { "kyc.partnerInviteCode": partner.inviteCode }
+      { distributorId: distributor._id },
+      ...(distributor.inviteCode ? [{ "kyc.distributorInviteCode": distributor.inviteCode }] : [])
     ]
   }).sort({ createdAt: -1 });
-  
-  // Merge summary with full partner profile
-  const summary = await computeSummaryForPartner(partner);
+
+  const summary = await computeSummaryForDistributor(distributor);
   res.json({
-    ...partner,
+    ...distributor,
     ...summary,
     referredBusinesses
   });
 });
 
-// Update Partner Profile
-router.put("/partner/profile", (await import("../middleware/auth.js")).auth, async (req, res) => {
-  if (req.user.role !== 'partner') return res.status(403).json({ error: 'forbidden' });
-  
+// Update Distributor Profile
+router.put("/distributor/profile", auth, async (req, res) => {
+  if (req.user.role !== "distributor") return res.status(403).json({ error: "forbidden" });
+
   const {
-    name,
-    phone,
-    businessName,
-    gstNumber,
-    panNumber,
-    address,
-    city,
-    state,
-    district,
-    pincode,
-    bankAccount,
-    profilePicture,
-    idCard
+    name, phone, businessName, gstNumber, panNumber,
+    address, city, state, district, pincode, bankAccount,
+    profilePicture, idCard
   } = req.body;
-  
+
   const updateData = {};
   if (name !== undefined) updateData.name = name;
   if (phone !== undefined) updateData.phone = phone;
@@ -419,94 +342,86 @@ router.put("/partner/profile", (await import("../middleware/auth.js")).auth, asy
   if (bankAccount !== undefined) updateData.bankAccount = bankAccount;
   if (profilePicture !== undefined) updateData.profilePicture = profilePicture;
   if (idCard !== undefined) updateData.idCard = idCard;
-  
-  const updatedPartner = await Partner.findByIdAndUpdate(req.user.id, updateData, { new: true }).lean();
-  await bumpCacheVersion(`partner:summary:${req.user.id}`);
-  
-  // Merge summary with updated profile
-  const summary = await computeSummaryForPartner(updatedPartner);
+
+  const updatedDistributor = await Distributor.findByIdAndUpdate(req.user.id, updateData, { new: true })
+    .select("-password -otp -otpExpiry")
+    .lean();
+
+  const summary = await computeSummaryForDistributor(updatedDistributor);
   res.json({
-    ...updatedPartner,
+    ...updatedDistributor,
     ...summary
   });
 });
 
-// Change Partner Password
-router.put("/partner/change-password", (await import("../middleware/auth.js")).auth, async (req, res) => {
-  if (req.user.role !== 'partner') return res.status(403).json({ error: 'forbidden' });
+// Change Distributor Password
+router.put("/distributor/change-password", auth, async (req, res) => {
+  if (req.user.role !== "distributor") return res.status(403).json({ error: "forbidden" });
 
   const { currentPassword, newPassword } = req.body;
-
   if (!newPassword) {
-    return res.status(400).json({ error: 'missing_fields' });
+    return res.status(400).json({ error: "missing_fields" });
   }
 
-  const partner = await Partner.findById(req.user.id);
-  if (!partner) return res.status(404).json({ error: 'not_found' });
+  const distributor = await Distributor.findById(req.user.id);
+  if (!distributor) return res.status(404).json({ error: "not_found" });
 
-  // Only check current password if one exists and is provided
-  if (partner.password && currentPassword) {
-    const isValid = await partner.comparePassword(currentPassword);
+  if (distributor.password && currentPassword) {
+    const isValid = await distributor.comparePassword(currentPassword);
     if (!isValid) {
-      return res.status(401).json({ error: 'invalid_current_password' });
+      return res.status(401).json({ error: "invalid_current_password" });
     }
   }
 
-  partner.password = newPassword;
-  await partner.save();
-
-  res.json({ message: 'password_updated' });
+  distributor.password = newPassword;
+  await distributor.save();
+  res.json({ message: "password_updated" });
 });
 
 // FORGOT PASSWORD - Step 1: Send OTP
-router.post("/partner/forgot-password", rateLimit("partner-forgot-password", 3, 600), async (req, res) => {
+router.post("/distributor/forgot-password", rateLimit("distributor-forgot-password", 3, 600), async (req, res) => {
   const { email } = req.body || {};
   if (!email) return res.status(400).json({ error: "missing_email" });
   if (!validateEmailFormat(email)) return res.status(400).json({ error: "invalid_email_format" });
 
-  const partner = await Partner.findOne({ email: email.toLowerCase(), isActive: true });
-  if (!partner) return res.status(404).json({ error: "partner_not_found" });
+  const distributor = await Distributor.findOne({ email: email.toLowerCase(), isActive: true });
+  if (!distributor) return res.status(404).json({ error: "distributor_not_found" });
 
   const otp = Math.floor(1000 + Math.random() * 9000).toString();
   const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
 
   await OTP.findOneAndUpdate(
-    { email: email.toLowerCase(), purpose: "PARTNER_FORGOT_PASSWORD" },
+    { email: email.toLowerCase(), purpose: "DISTRIBUTOR_FORGOT_PASSWORD" },
     { otp, expiresAt },
     { upsert: true }
   );
 
   try {
-    await sendOTP(email, otp, "PARTNER_FORGOT_PASSWORD");
+    await sendOTP(email, otp, "DISTRIBUTOR_FORGOT_PASSWORD");
     res.json({ message: "otp_sent" });
-  } catch (err) {
+  } catch {
     res.status(500).json({ error: "failed_to_send_email" });
   }
 });
 
 // FORGOT PASSWORD - Step 2: Reset
-router.post("/partner/reset-password", rateLimit("partner-reset-password", 5, 600), async (req, res) => {
+router.post("/distributor/reset-password", rateLimit("distributor-reset-password", 5, 600), async (req, res) => {
   const { email, otp, newPassword } = req.body || {};
   if (!email || !otp || !newPassword) return res.status(400).json({ error: "missing_fields" });
 
-  const record = await OTP.findOne({ email: email.toLowerCase(), otp, purpose: "PARTNER_FORGOT_PASSWORD" });
+  const record = await OTP.findOne({ email: email.toLowerCase(), otp, purpose: "DISTRIBUTOR_FORGOT_PASSWORD" });
   if (!record) return res.status(400).json({ error: "invalid_otp" });
 
-  const partner = await Partner.findOne({ email: email.toLowerCase() });
-  if (!partner) return res.status(404).json({ error: "partner_not_found" });
+  const distributor = await Distributor.findOne({ email: email.toLowerCase() });
+  if (!distributor) return res.status(404).json({ error: "distributor_not_found" });
 
-  partner.password = newPassword;
-  await partner.save();
-
+  distributor.password = newPassword;
+  await distributor.save();
   await OTP.deleteOne({ _id: record._id });
 
   res.json({ message: "password_reset_success" });
 });
 
-/**
- * GET /api/public/bank-details
- * Exposes company bank & QR payment information ONLY IF enabled & configured by admin.
- */
 router.get("/bank-details", async (req, res) => {
   try {
     const settings = await Settings.getDefaultSettings();

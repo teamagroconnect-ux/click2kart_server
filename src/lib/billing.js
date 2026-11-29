@@ -52,23 +52,33 @@ export const createBillFromData = async ({ customerData, items, paymentType, cou
     // If no existing, don't auto-create unless needed
   }
 
+  const existingOrder = existingOrderId ? await Order.findById(existingOrderId).lean() : null;
+  const pricingRole = existingOrder?.orderSource === "DISTRIBUTOR" ? "DISTRIBUTOR" : "RETAILER";
+  const skipStockDeduction = !!(existingOrder && (existingOrder.stockDeducted || existingOrder.fulfillmentType === "DISTRIBUTOR"));
+
   const ids = items.map((x) => x.productId || x.product);
   const products = await Product.find({ _id: { $in: ids }, isActive: true });
   
-  // Re-verify stock
-  for (const it of items) {
-    const p = products.find((x) => (x._id || x.productId).toString() === (it.productId || it.product).toString());
-    const qty = Number(it.quantity);
-    if (!p) throw new Error(`insufficient_stock:unknown`);
-    if (it.variantSku) {
-      const v = (p.variants || []).find(v => v.sku === String(it.variantSku));
-      if (!v || (v.stock || 0) < qty) throw new Error(`insufficient_stock:${p.name}`);
-    } else {
-      if (p.stock < qty) throw new Error(`insufficient_stock:${p.name}`);
+  // Re-verify stock only when billing directly or when order has not already deducted stock
+  if (!skipStockDeduction) {
+    for (const it of items) {
+      const p = products.find((x) => (x._id || x.productId).toString() === (it.productId || it.product).toString());
+      const qty = Number(it.quantity);
+      if (!p) throw new Error(`insufficient_stock:unknown`);
+      if (it.variantSku) {
+        const v = (p.variants || []).find(v => v.sku === String(it.variantSku));
+        if (!v || (v.stock || 0) < qty) throw new Error(`insufficient_stock:${p.name}`);
+      } else {
+        if (p.stock < qty) throw new Error(`insufficient_stock:${p.name}`);
+      }
     }
   }
 
-  const totals = computeTotals(products, items.map(it => ({ ...it, productId: it.productId || it.product, variantSku: it.variantSku })));
+  const totals = computeTotals(
+    products,
+    items.map(it => ({ ...it, productId: it.productId || it.product, variantSku: it.variantSku })),
+    { pricingRole }
+  );
   const billItems = totals.items.map(it => {
     const p = products.find(x => x._id.toString() === it.product.toString());
     const v = it.variantSku ? (p?.variants || []).find(v => v.sku === String(it.variantSku)) : null;
@@ -94,44 +104,46 @@ export const createBillFromData = async ({ customerData, items, paymentType, cou
 
   try {
     await session.withTransaction(async () => {
-      for (const it of items) {
-        const p = products.find((x) => (x._id || x.productId).toString() === (it.productId || it.product).toString());
-        if (it.variantSku) {
-          const idx = (p.variants || []).findIndex(v => v.sku === String(it.variantSku));
-          const before = p.variants[idx]?.stock || 0;
-          p.variants[idx].stock = before - Number(it.quantity);
-          // Recalculate total product stock
-          p.stock = (p.variants || []).filter(v => v.isActive !== false).reduce((s, v) => s + (v.stock || 0), 0);
-          await p.save({ session });
-          await StockTxn.create([
-            {
-              product: p._id,
-              type: "SOLD",
-              quantity: Number(it.quantity),
-              before,
-              after: p.variants[idx].stock,
-              refType: "BILL",
-              refId: invoiceNumber,
-              variantSku: String(it.variantSku)
-            }
-          ], { session });
-        } else {
-          await Product.updateOne(
-            { _id: p._id, stock: { $gte: it.quantity } },
-            { $inc: { stock: -Number(it.quantity) } },
-            { session }
-          );
-          await StockTxn.create([
-            {
-              product: p._id,
-              type: "SOLD",
-              quantity: Number(it.quantity),
-              before: p.stock,
-              after: p.stock - Number(it.quantity),
-              refType: "BILL",
-              refId: invoiceNumber
-            }
-          ], { session });
+      if (!skipStockDeduction) {
+        for (const it of items) {
+          const p = products.find((x) => (x._id || x.productId).toString() === (it.productId || it.product).toString());
+          if (it.variantSku) {
+            const idx = (p.variants || []).findIndex(v => v.sku === String(it.variantSku));
+            const before = p.variants[idx]?.stock || 0;
+            p.variants[idx].stock = before - Number(it.quantity);
+            // Recalculate total product stock
+            p.stock = (p.variants || []).filter(v => v.isActive !== false).reduce((s, v) => s + (v.stock || 0), 0);
+            await p.save({ session });
+            await StockTxn.create([
+              {
+                product: p._id,
+                type: "SOLD",
+                quantity: Number(it.quantity),
+                before,
+                after: p.variants[idx].stock,
+                refType: "BILL",
+                refId: invoiceNumber,
+                variantSku: String(it.variantSku)
+              }
+            ], { session });
+          } else {
+            await Product.updateOne(
+              { _id: p._id, stock: { $gte: it.quantity } },
+              { $inc: { stock: -Number(it.quantity) } },
+              { session }
+            );
+            await StockTxn.create([
+              {
+                product: p._id,
+                type: "SOLD",
+                quantity: Number(it.quantity),
+                before: p.stock,
+                after: p.stock - Number(it.quantity),
+                refType: "BILL",
+                refId: invoiceNumber
+              }
+            ], { session });
+          }
         }
       }
 
@@ -140,6 +152,7 @@ export const createBillFromData = async ({ customerData, items, paymentType, cou
           {
             invoiceNumber,
             customer: cust?._id,
+            distributor: existingOrder?.orderSource === "DISTRIBUTOR" ? existingOrder?.distributorBuyer?.id : undefined,
             offlineCustomer: offlineCust?._id,
             customerDetails,
             items: billItems,

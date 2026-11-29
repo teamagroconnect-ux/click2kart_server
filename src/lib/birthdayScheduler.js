@@ -1,7 +1,7 @@
 
 import cron from "node-cron";
 import Customer from "../models/Customer.js";
-import Partner from "../models/Partner.js";
+import Distributor from "../models/Distributor.js";
 import Settings from "../models/Settings.js";
 import { sendEmail } from "./mailer.js";
 
@@ -84,29 +84,29 @@ const checkAndSendBirthdayWishes = async () => {
       return dob.getDate() === day && dob.getMonth() === month;
     });
 
-    // Find partners with birthday today
-    const partners = await Partner.find({
+    // Find distributors with birthday today
+    const distributors = await Distributor.find({
       dob: {
         $exists: true,
         $ne: null
       }
     });
 
-    const birthdayPartners = partners.filter(partner => {
-      const dob = new Date(partner.dob);
+    const birthdayDistributors = distributors.filter(distributor => {
+      const dob = new Date(distributor.dob);
       return dob.getDate() === day && dob.getMonth() === month;
     });
 
-    console.log(`Found ${birthdayCustomers.length} customers and ${birthdayPartners.length} partners with birthdays today!`);
+    console.log(`Found ${birthdayCustomers.length} customers and ${birthdayDistributors.length} distributors with birthdays today!`);
 
     // Send wishes to customers
     for (const customer of birthdayCustomers) {
       await sendBirthdayWish(customer, "customer");
     }
 
-    // Send wishes to partners
-    for (const partner of birthdayPartners) {
-      await sendBirthdayWish(partner, "partner");
+    // Send wishes to distributors
+    for (const distributor of birthdayDistributors) {
+      await sendBirthdayWish(distributor, "distributor");
     }
 
   } catch (err) {

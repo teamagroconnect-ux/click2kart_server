@@ -1,29 +1,38 @@
 import Bill from "../models/Bill.js";
 import Counter from "../models/Counter.js";
 
-export const computeTotals = (products, items) => {
+export const computeTotals = (products, items, options = {}) => {
+  const pricingRole = options?.pricingRole === "DISTRIBUTOR" ? "DISTRIBUTOR" : "RETAILER";
   const enriched = [];
   let subtotal = 0;
   let gstTotal = 0;
   const map = new Map();
   for (const it of items) {
-    const p = products.find((x) => x._id.toString() === it.productId);
+    const p = products.find((x) => x._id.toString() === it.productId.toString());
     if (!p) throw new Error("product_not_found");
     const qty = Number(it.quantity);
     if (!Number.isInteger(qty) || qty <= 0) throw new Error("invalid_quantity");
 
     const variant = it.variantSku ? (p.variants || []).find(v => v.sku === it.variantSku) : null;
-    let effectivePrice = variant?.price ?? p.price;
-    // Bulk pricing: prefer highest applicable tier
-    if (Array.isArray(p.bulkTiers) && p.bulkTiers.length) {
-      const tiers = p.bulkTiers.slice().sort((a,b) => a.quantity - b.quantity);
-      const applicable = tiers.filter(t => qty >= Number(t.quantity || 0)).pop();
-      if (applicable) {
-        const off = Number(applicable.priceReduction || 0);
-        effectivePrice = Math.max(0, (variant?.price ?? p.price) - off);
+    let effectivePrice;
+    if (pricingRole === "DISTRIBUTOR") {
+      // Distributors get dedicated distributorPrice with NO bulk discount
+      effectivePrice = variant
+        ? (variant.distributorPrice != null ? Number(variant.distributorPrice) : (variant.price ?? p.distributorPrice ?? p.price))
+        : (p.distributorPrice != null ? Number(p.distributorPrice) : p.price);
+    } else {
+      effectivePrice = variant?.price ?? p.price;
+      // Bulk pricing: ONLY for retailers (prefer highest applicable tier)
+      if (Array.isArray(p.bulkTiers) && p.bulkTiers.length) {
+        const tiers = p.bulkTiers.slice().sort((a,b) => a.quantity - b.quantity);
+        const applicable = tiers.filter(t => qty >= Number(t.quantity || 0)).pop();
+        if (applicable) {
+          const off = Number(applicable.priceReduction || 0);
+          effectivePrice = Math.max(0, (variant?.price ?? p.price) - off);
+        }
+      } else if (p.bulkDiscountQuantity > 0 && qty >= p.bulkDiscountQuantity) {
+        effectivePrice = Math.max(0, (variant?.price ?? p.price) - (p.bulkDiscountPriceReduction || 0));
       }
-    } else if (p.bulkDiscountQuantity > 0 && qty >= p.bulkDiscountQuantity) {
-      effectivePrice = Math.max(0, (variant?.price ?? p.price) - (p.bulkDiscountPriceReduction || 0));
     }
 
     const lineTotal = effectivePrice * qty;

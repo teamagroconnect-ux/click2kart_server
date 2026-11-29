@@ -20,28 +20,23 @@ const _recCache = new Map(); // key -> { expire:number, data:any }
 const _now = () => Date.now();
 const _mkKey = (id, cart) => `${id}|${(cart||[]).join(",")}`;
 
-const isViewerAuthorized = (req) => {
+const getViewerRole = (req) => {
   try {
     const header = req.headers.authorization || "";
     const [type, token] = header.split(" ");
     if (type === "Bearer" && token) {
       const payload = jwt.verify(token, process.env.JWT_SECRET);
-      return !!payload;
+      return payload?.role || null;
     }
   } catch {}
-  return false;
+  return null;
 };
 
+const isViewerAuthorized = (req) => !!getViewerRole(req);
+
 const isAdmin = (req) => {
-  try {
-    const header = req.headers.authorization || "";
-    const [type, token] = header.split(" ");
-    if (type === "Bearer" && token) {
-      const payload = jwt.verify(token, process.env.JWT_SECRET);
-      return payload.role === "admin";
-    }
-  } catch {}
-  return false;
+  const role = getViewerRole(req);
+  return role === "admin" || role === "staff";
 };
 
 const normalizeSpecifications = (arr) => {
@@ -66,22 +61,56 @@ const withDerived = (p) => {
   return obj;
 };
 
-const sanitizeProduct = (p, canViewPrice) => {
+const sanitizeProduct = (p, canViewPrice, viewerRole = null) => {
   let obj = withDerived(p);
-  if (canViewPrice) return obj;
-  delete obj.price;
-  delete obj.gst;
-  delete obj.mrp;
-  delete obj.discountPercent;
-  delete obj.priceTrend;
-  delete obj.bulkDiscountQuantity;
-  delete obj.bulkDiscountPriceReduction;
-  delete obj.bulkTiers;
-  if (Array.isArray(obj.variants)) {
-    obj.variants = obj.variants.map(v => {
-      const { price, mrp, ...rest } = v;
-      return rest;
-    });
+  if (!canViewPrice) {
+    delete obj.price;
+    delete obj.distributorPrice;
+    delete obj.gst;
+    delete obj.mrp;
+    delete obj.discountPercent;
+    delete obj.priceTrend;
+    delete obj.bulkDiscountQuantity;
+    delete obj.bulkDiscountPriceReduction;
+    delete obj.bulkTiers;
+    if (Array.isArray(obj.variants)) {
+      obj.variants = obj.variants.map(v => {
+        const { price, distributorPrice, mrp, ...rest } = v;
+        return rest;
+      });
+    }
+    return obj;
+  }
+
+  if (viewerRole === "distributor") {
+    const distPrice = obj.distributorPrice != null ? Number(obj.distributorPrice) : Number(obj.price || 0);
+    obj.price = distPrice;
+    obj.distributorPrice = distPrice;
+    obj.bulkDiscountQuantity = 0;
+    obj.bulkDiscountPriceReduction = 0;
+    obj.bulkTiers = [];
+    if (obj.mrp != null && obj.mrp > distPrice) {
+      obj.discountPercent = Math.round(((Number(obj.mrp) - distPrice) / Number(obj.mrp)) * 100);
+    }
+    if (Array.isArray(obj.variants)) {
+      obj.variants = obj.variants.map(v => {
+        const vDistPrice = v.distributorPrice != null
+          ? Number(v.distributorPrice)
+          : (v.price != null ? Number(v.price) : distPrice);
+        return { ...v, price: vDistPrice, distributorPrice: vDistPrice };
+      });
+    }
+    return obj;
+  }
+
+  if (viewerRole !== "admin" && viewerRole !== "staff") {
+    delete obj.distributorPrice;
+    if (Array.isArray(obj.variants)) {
+      obj.variants = obj.variants.map(v => {
+        const { distributorPrice, ...rest } = v;
+        return rest;
+      });
+    }
   }
   return obj;
 };
@@ -91,14 +120,15 @@ router.get("/grouped", async (req, res) => {
   if (!connected) return res.status(503).json({ error: "database_unavailable", items: [] });
 
   const { brand, category } = req.query;
-  const canViewPrice = isViewerAuthorized(req);
-  const isAdminUser = isAdmin(req);
+  const viewerRole = getViewerRole(req);
+  const canViewPrice = !!viewerRole;
+  const isAdminUser = viewerRole === "admin" || viewerRole === "staff";
   
   // Get current version for grouped products to avoid slow pattern deletes
   const version = await getCacheVersion("products:grouped");
   
   // Create a unique key for the cache with versioning
-  const cacheKey = `products:grouped:v${version}:a=${isAdminUser}:${brand || "all"}:${category || "all"}:${canViewPrice}`;
+  const cacheKey = `products:grouped:v${version}:r=${viewerRole || "anon"}:a=${isAdminUser}:${brand || "all"}:${category || "all"}:${canViewPrice}`;
 
   const formatted = await getOrSetCache(cacheKey, async () => {
     const query = {};
@@ -138,7 +168,7 @@ router.get("/grouped", async (req, res) => {
     
     return groupedResults.map(group => ({
       category: group.categoryInfo,
-      items: group.products.map(p => sanitizeProduct(p, canViewPrice))
+      items: group.products.map(p => sanitizeProduct(p, canViewPrice, viewerRole))
     }));
   }, 3600); // 1 hour
 
@@ -163,14 +193,15 @@ router.get("/", async (req, res) => {
   const { brand, category, subCategory, store, section, q, status, page: _page, limit: _limit } = req.query;
   const page = Math.max(1, parseInt(_page) || 1);
   const limit = Math.min(100, Math.max(1, parseInt(_limit) || 20));
-  const canViewPrice = isViewerAuthorized(req);
-  const isAdminUser = isAdmin(req);
+  const viewerRole = getViewerRole(req);
+  const canViewPrice = !!viewerRole;
+  const isAdminUser = viewerRole === "admin" || viewerRole === "staff";
   
   // Get current version for products to avoid slow pattern deletes
   const version = await getCacheVersion("products:list");
   
   // Dynamic key based on query params
-  const cacheKey = `products:list:v${version}:a=${isAdminUser}:q=${q || ""}:p=${page}:l=${limit}:b=${brand || ""}:c=${category || ""}:sc=${subCategory || ""}:st=${store || ""}:sec=${section || ""}:status=${status || "all"}:vp=${canViewPrice}`;
+  const cacheKey = `products:list:v${version}:r=${viewerRole || "anon"}:a=${isAdminUser}:q=${q || ""}:p=${page}:l=${limit}:b=${brand || ""}:c=${category || ""}:sc=${subCategory || ""}:st=${store || ""}:sec=${section || ""}:status=${status || "all"}:vp=${canViewPrice}`;
 
   const result = await getOrSetCache(cacheKey, async () => {
     const query = {};
@@ -224,7 +255,7 @@ router.get("/", async (req, res) => {
     }
     
     const items = await cursor.skip((page - 1) * limit).limit(limit);
-    const safeItems = items.map((it) => sanitizeProduct(it, canViewPrice));
+    const safeItems = items.map((it) => sanitizeProduct(it, canViewPrice, viewerRole));
     
     return { page, limit, total, items: safeItems };
   }, 3600); // 1 hour
@@ -293,11 +324,12 @@ router.get("/:idOrSlug", async (req, res) => {
   await item.populate("category", "name");
   await item.populate("subCategory", "name");
   
-  const isAdminUser = isAdmin(req);
+  const viewerRole = getViewerRole(req);
+  const isAdminUser = viewerRole === "admin" || viewerRole === "staff";
   if (!isAdminUser && !item.isActive) return res.status(404).json({ error: "not_found" });
   if (!isAdminUser && !item.isLive) return res.status(404).json({ error: "not_found" });
-  const canViewPrice = isViewerAuthorized(req);
-  res.json(sanitizeProduct(item, canViewPrice));
+  const canViewPrice = !!viewerRole;
+  res.json(sanitizeProduct(item, canViewPrice, viewerRole));
 });
 
 // Similar products by category
@@ -306,14 +338,15 @@ router.get("/:idOrSlug/recommendations", async (req, res) => {
   let base;
   
   if (mongoose.isValidObjectId(idOrSlug)) {
-    base = await Product.findById(idOrSlug).select({ category: 1, brand: 1, price: 1, _id: 1, isActive: 1 });
+    base = await Product.findById(idOrSlug).select({ category: 1, brand: 1, price: 1, _id: 1, isActive: 1, isLive: 1 });
   }
   
   if (!base) {
-    base = await Product.findOne({ slug: idOrSlug }).select({ category: 1, brand: 1, price: 1, _id: 1, isActive: 1 });
+    base = await Product.findOne({ slug: idOrSlug }).select({ category: 1, brand: 1, price: 1, _id: 1, isActive: 1, isLive: 1 });
   }
   
-  const isAdminUser = isAdmin(req);
+  const viewerRole = getViewerRole(req);
+  const isAdminUser = viewerRole === "admin" || viewerRole === "staff";
   if (!isAdminUser && (!base || !base.isActive)) return res.status(404).json({ error: "not_found" });
   if (!isAdminUser && !base.isLive) return res.status(404).json({ error: "not_found" });
   const limit = Math.min(20, Math.max(1, parseInt(req.query.limit) || 6));
@@ -331,16 +364,17 @@ router.get("/:idOrSlug/recommendations", async (req, res) => {
   const items = await Product.find(itemsQuery)
     .sort({ stock: -1, createdAt: -1 })
     .limit(limit);
-  const canViewPrice = isViewerAuthorized(req);
-  res.json(items.map((it) => sanitizeProduct(it, canViewPrice)));
+  const canViewPrice = !!viewerRole;
+  res.json(items.map((it) => sanitizeProduct(it, canViewPrice, viewerRole)));
 });
 
   // Single recommendation for add-to-cart modal
 router.get("/recommend", async (req, res) => {
   const id = String(req.query.productId || "").trim();
   if (!mongoose.isValidObjectId(id)) return res.status(400).json({ error: "invalid_id" });
-  const base = await Product.findById(id).select({ category: 1, brand: 1, price: 1, isActive: 1 });
-  const isAdminUser = isAdmin(req);
+  const base = await Product.findById(id).select({ category: 1, brand: 1, price: 1, isActive: 1, isLive: 1 });
+  const viewerRole = getViewerRole(req);
+  const isAdminUser = viewerRole === "admin" || viewerRole === "staff";
   if (!isAdminUser && (!base || !base.isActive)) return res.status(404).json({ error: "not_found" });
   if (!isAdminUser && !base.isLive) return res.status(404).json({ error: "not_found" });
   const priceRange = {
@@ -355,8 +389,8 @@ router.get("/recommend", async (req, res) => {
   const key = _mkKey(id, excludeIds);
   const cached = _recCache.get(key);
   if (cached && cached.expire > _now()) {
-    const canViewPrice = isViewerAuthorized(req);
-    return res.json({ items: (cached.data || []).map((it) => sanitizeProduct(it, canViewPrice)) });
+    const canViewPrice = !!viewerRole;
+    return res.json({ items: (cached.data || []).map((it) => sanitizeProduct(it, canViewPrice, viewerRole)) });
   }
   const filter = {
     isActive: true,
@@ -372,12 +406,79 @@ router.get("/recommend", async (req, res) => {
   }).sort((a, b) => (b.margin - a.margin));
   const pick = withMargin.length ? [withMargin[0].doc] : [];
   _recCache.set(key, { expire: _now() + 30_000, data: pick });
-  const canViewPrice = isViewerAuthorized(req);
-  res.json({ items: pick.map((it) => sanitizeProduct(it, canViewPrice)) });
+  const canViewPrice = !!viewerRole;
+  res.json({ items: pick.map((it) => sanitizeProduct(it, canViewPrice, viewerRole)) });
+});
+
+router.post("/bulk-distributor-price", auth, requirePermission("products"), async (req, res) => {
+  const { mode = "PERCENT_DISCOUNT", value, scope = "ALL", categoryId } = req.body || {};
+  const numVal = Number(value);
+  if (!Number.isFinite(numVal) || numVal < 0) {
+    return res.status(400).json({ error: "invalid_value" });
+  }
+  if (mode === "PERCENT_DISCOUNT" && numVal >= 100) {
+    return res.status(400).json({ error: "discount_must_be_under_100" });
+  }
+
+  const query = {};
+  if (categoryId && mongoose.isValidObjectId(categoryId)) {
+    query.category = categoryId;
+  }
+
+  const calcDistPrice = (retailerPrice) => {
+    const base = Number(retailerPrice || 0);
+    if (mode === "EXACT") return Math.max(0, Math.round(numVal * 100) / 100);
+    if (mode === "FLAT_REDUCTION") return Math.max(0, Math.round((base - numVal) * 100) / 100);
+    return Math.max(0, Math.round(base * (1 - numVal / 100) * 100) / 100);
+  };
+
+  const products = await Product.find(query);
+  let updatedProducts = 0;
+  let updatedVariants = 0;
+
+  for (const prod of products) {
+    let dirty = false;
+    if (scope === "ALL" || prod.distributorPrice == null) {
+      prod.distributorPrice = calcDistPrice(prod.price);
+      dirty = true;
+      updatedProducts++;
+    }
+    if (Array.isArray(prod.variants) && prod.variants.length > 0) {
+      for (const v of prod.variants) {
+        if (scope === "ALL" || v.distributorPrice == null) {
+          v.distributorPrice = calcDistPrice(v.price ?? prod.price);
+          dirty = true;
+          updatedVariants++;
+        }
+      }
+    }
+    if (dirty) {
+      await prod.save();
+    }
+  }
+
+  await bumpCacheVersion("products:grouped");
+  await bumpCacheVersion("products:list");
+  res.json({ updatedProducts, updatedVariants });
+});
+
+router.patch("/:id/distributor-price", auth, requirePermission("products"), async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: "invalid_id" });
+  const { distributorPrice } = req.body || {};
+  const val = (distributorPrice === "" || distributorPrice == null) ? undefined : Number(distributorPrice);
+  if (val !== undefined && (!Number.isFinite(val) || val < 0)) {
+    return res.status(400).json({ error: "invalid_distributor_price" });
+  }
+  const update = val === undefined ? { $unset: { distributorPrice: "" } } : { $set: { distributorPrice: val } };
+  const doc = await Product.findByIdAndUpdate(req.params.id, update, { new: true });
+  if (!doc) return res.status(404).json({ error: "not_found" });
+  await bumpCacheVersion("products:grouped");
+  await bumpCacheVersion("products:list");
+  res.json(doc);
 });
 
 router.post("/", auth, requirePermission("products"), async (req, res) => {
-  const { name, price, categoryId, subCategoryId, images, stock, weight, volumetricWeight, gst, description, highlights, specifications, bulkDiscountQuantity, bulkDiscountPriceReduction, mrp, bulkTiers, variants, brandId, minOrderQty, store, section, hsnCode, sku, packSize, partnerBenefit, userDiscount, isActive, isLive } = req.body || {};
+  const { name, price, distributorPrice, categoryId, subCategoryId, images, stock, weight, volumetricWeight, gst, description, highlights, specifications, bulkDiscountQuantity, bulkDiscountPriceReduction, mrp, bulkTiers, variants, brandId, minOrderQty, store, section, hsnCode, sku, packSize, userDiscount, isActive, isLive } = req.body || {};
   if (!name || price == null || stock == null || !categoryId) return res.status(400).json({ error: "missing_fields" });
   
   if (brandId && !mongoose.isValidObjectId(brandId)) return res.status(400).json({ error: "invalid_brand" });
@@ -391,6 +492,7 @@ router.post("/", auth, requirePermission("products"), async (req, res) => {
     name: String(name).trim(),
     description: description || "",
     price: Number(price),
+    distributorPrice: distributorPrice != null && distributorPrice !== "" ? Number(distributorPrice) : undefined,
     sku: sku ? String(sku).trim() : undefined,
     hsnCode: hsnCode ? String(hsnCode).trim() : "",
     brand: brandId || null,
@@ -433,6 +535,7 @@ router.post("/", auth, requirePermission("products"), async (req, res) => {
         _id: v._id || new mongoose.Types.ObjectId(),
         attributes: variantAttrs,
         price: Number(v?.price ?? price),
+        distributorPrice: v?.distributorPrice != null && v.distributorPrice !== "" ? Number(v.distributorPrice) : (distributorPrice != null && distributorPrice !== "" ? Number(distributorPrice) : undefined),
         mrp: v?.mrp == null ? undefined : Number(v?.mrp),
         stock: Number(v?.stock ?? 0),
         sku: v?.sku ? String(v.sku).trim() : "",
@@ -441,7 +544,6 @@ router.post("/", auth, requirePermission("products"), async (req, res) => {
         images: Array.isArray(v?.images) ? v.images.map(i => (typeof i === "string" ? { url: i } : i)).filter(i => i && i.url) : []
       };
     }) : [],
-    partnerBenefit: partnerBenefit || { discountType: "PERCENT", value: 0 },
     userDiscount: userDiscount || { discountType: "PERCENT", value: 0 },
     isActive: isActive != null ? !!isActive : false,
     isLive: isLive != null ? !!isLive : true
@@ -462,9 +564,12 @@ router.post("/", auth, requirePermission("products"), async (req, res) => {
 
 router.put("/:id", auth, requirePermission("products"), async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: "invalid_id" });
-  const allowed = ["name", "description", "highlights", "specifications", "price", "categoryId", "subCategoryId", "images", "stock", "weight", "volumetricWeight", "gst", "mrp", "isActive", "isLive", "bulkDiscountQuantity", "bulkDiscountPriceReduction", "bulkTiers", "variants", "brandId", "minOrderQty", "store", "section", "hsnCode", "sku", "packSize", "partnerBenefit", "userDiscount"];
+  const allowed = ["name", "description", "highlights", "specifications", "price", "distributorPrice", "categoryId", "subCategoryId", "images", "stock", "weight", "volumetricWeight", "gst", "mrp", "isActive", "isLive", "bulkDiscountQuantity", "bulkDiscountPriceReduction", "bulkTiers", "variants", "brandId", "minOrderQty", "store", "section", "hsnCode", "sku", "packSize", "userDiscount"];
   const payload = {};
   for (const k of allowed) if (k in req.body) payload[k] = req.body[k];
+  if (payload.distributorPrice !== undefined) {
+    payload.distributorPrice = (payload.distributorPrice === "" || payload.distributorPrice == null) ? undefined : Number(payload.distributorPrice);
+  }
   if (payload.packSize !== undefined) payload.packSize = Number(payload.packSize || 1);
   if (payload.volumetricWeight !== undefined) {
     payload.volumetricWeight = {
@@ -474,7 +579,7 @@ router.put("/:id", auth, requirePermission("products"), async (req, res) => {
     };
   }
   
-  const beforeDoc = await Product.findById(req.params.id).select({ price: 1, bulkTiers: 1, gst: 1, minOrderQty: 1, variants: 1, stock: 1 });
+  const beforeDoc = await Product.findById(req.params.id).select({ price: 1, distributorPrice: 1, bulkTiers: 1, gst: 1, minOrderQty: 1, variants: 1, stock: 1 });
   if (!beforeDoc) return res.status(404).json({ error: "not_found" });
 
   if (payload.brandId) {
@@ -520,16 +625,24 @@ router.put("/:id", auth, requirePermission("products"), async (req, res) => {
           variantAttrs[key.toLowerCase()] = String(val || '').trim();
         });
       }
-      // If variant exists, keep its stock unless explicitly provided
+      // If variant exists, keep its stock & distributorPrice unless explicitly provided
       let existingStock = 0;
+      let existingDistPrice = undefined;
       if (v._id && beforeDoc && beforeDoc.variants) {
         const existing = beforeDoc.variants.find(ex => ex._id.toString() === v._id.toString());
-        if (existing) existingStock = existing.stock || 0;
+        if (existing) {
+          existingStock = existing.stock || 0;
+          existingDistPrice = existing.distributorPrice;
+        }
       }
+      const nextDistPrice = v.distributorPrice !== undefined
+        ? (v.distributorPrice === "" || v.distributorPrice == null ? undefined : Number(v.distributorPrice))
+        : existingDistPrice;
       return {
         _id: v._id || new mongoose.Types.ObjectId(),
         attributes: variantAttrs,
         price: Number(v?.price ?? 0),
+        distributorPrice: nextDistPrice,
         mrp: v?.mrp == null ? undefined : Number(v?.mrp),
         stock: v.stock != null ? Number(v.stock) : existingStock,
         sku: v?.sku ? String(v.sku).trim() : "",
@@ -630,6 +743,7 @@ router.post("/:id/variants", auth, requirePermission("products"), async (req, re
     _id: new mongoose.Types.ObjectId(),
     attributes: attrs,
     price: Number(v?.price ?? p.price ?? 0),
+    distributorPrice: v?.distributorPrice != null && v.distributorPrice !== "" ? Number(v.distributorPrice) : (p.distributorPrice != null ? Number(p.distributorPrice) : undefined),
     mrp: v?.mrp == null ? undefined : Number(v?.mrp),
     stock: Number(v?.stock ?? 0),
     sku,
@@ -695,6 +809,9 @@ router.put("/:id/variants/:vid", auth, requirePermission("products"), async (req
   }
   if (payload.weight != null) v.weight = Number(payload.weight);
   if (payload.price != null) v.price = Number(payload.price);
+  if (payload.distributorPrice !== undefined) {
+    v.distributorPrice = (payload.distributorPrice === "" || payload.distributorPrice == null) ? undefined : Number(payload.distributorPrice);
+  }
   if (payload.mrp != null) v.mrp = Number(payload.mrp);
   if (payload.stock != null) {
     const qty = Number(payload.stock);

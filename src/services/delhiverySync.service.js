@@ -83,6 +83,14 @@ export const syncActiveDelhiveryOrders = async () => {
           order.shipping.trackingUrl = `https://www.delhivery.com/track/package/${waybill}`;
         }
         await order.save();
+        if (order.orderSource === "DISTRIBUTOR" && targetStatus === "DELIVERED") {
+          try {
+            const { addStockToDistributorFromOrder } = await import("./distributorInventory.service.js");
+            await addStockToDistributorFromOrder(order, { id: "DELHIVERY_SYNC", role: "system" });
+          } catch (distErr) {
+            console.error("[DelhiverySync] Failed to credit distributor inventory:", distErr);
+          }
+        }
         updatedCount++;
         details.push({
           orderId: order._id,
