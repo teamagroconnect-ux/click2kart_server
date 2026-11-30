@@ -745,11 +745,11 @@ async function validateAdminStockForDistributorPurchase(items) {
 
 function buildDistributorShippingAddress(dist) {
   return {
-    line1: dist.address || dist.businessName || dist.name || "",
-    line2: dist.district || "",
-    city: dist.city || "",
-    state: dist.state || "",
-    pincode: dist.pincode || ""
+    line1: dist.address || dist.pickupAddress?.line1 || dist.businessName || dist.name || "",
+    line2: dist.district || dist.pickupAddress?.line2 || "",
+    city: dist.city || dist.pickupAddress?.city || "",
+    state: dist.state || dist.pickupAddress?.state || "",
+    pincode: dist.pincode || dist.pickupAddress?.pincode || ""
   };
 }
 
@@ -776,7 +776,12 @@ router.post("/purchase-orders/prepare-payment", auth, requireRole("distributor")
       currency: "INR",
       receipt: `dist_po_${Date.now()}`
     });
-    return res.json({ razorpayOrderId: rp.id, amountPaise: rp.amount, total: totals.total });
+    return res.json({
+      razorpayOrderId: rp.id,
+      amountPaise: rp.amount,
+      total: totals.total,
+      keyId: process.env.RAZORPAY_KEY_ID
+    });
   } catch (err) {
     return res.status(err.statusCode || 500).json({ error: err.message || "payment_initiation_failed" });
   }

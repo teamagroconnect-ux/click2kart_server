@@ -191,11 +191,14 @@ export const createBillFromData = async ({ customerData, items, paymentType, cou
       }
 
       if (existingOrderId) {
-        await Order.findByIdAndUpdate(existingOrderId, { 
-          billId: billDoc._id, 
-          status: "FULFILLED",
-          notes: `Auto-billed: ${invoiceNumber}` 
-        }, { session });
+        await Order.findByIdAndUpdate(
+          existingOrderId,
+          {
+            billId: billDoc._id,
+            ...(!existingOrder?.notes ? { notes: `Auto-billed: ${invoiceNumber}` } : {})
+          },
+          { session }
+        );
       } else {
         await Order.create([{
           type: "BILL",

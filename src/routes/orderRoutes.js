@@ -31,7 +31,12 @@ import {
   settleDistributorOrderOnDelivery,
   reverseDistributorWalletOnCancel
 } from "../services/razorpayRoute.service.js";
-import { tryCreateDelhiveryShipment, resolveOrderPickupDetails } from "../services/delhivery.service.js";
+import {
+  tryCreateDelhiveryShipment,
+  resolveOrderPickupDetails,
+  generateDelhiveryPackingSlip,
+  syncSingleOrderDelhiveryStatus
+} from "../services/delhivery.service.js";
 
 const isAdmin = (req) => {
   try {
@@ -1223,24 +1228,24 @@ router.patch("/:id/approve-manual", auth, requirePermission("orders"), async (re
 
   await order.save();
 
-  // Trigger automatic billing only for full online payments (MANUAL in this case)
-  if (order.paymentMethod === "MANUAL") {
+  // Trigger automatic billing only for full online/manual payments when not already billed
+  if (order.paymentMethod === "MANUAL" && !order.billId) {
     try {
-      await createBillFromData({
+      const bill = await createBillFromData({
         customerData: { phone: order.customer.phone, name: order.customer.name, email: order.customer.email },
         items: order.items.map(it => ({ product: it.product, variantSku: it.variantSku, quantity: it.quantity })),
         paymentType: "MANUAL",
         existingOrderId: order._id
       });
+      if (bill?._id) order.billId = bill._id;
     } catch (err) {
       console.error("Auto-billing failed after manual approval:", err);
     }
   }
 
-  // Auto-create shipment after approval
-  try {
-    if (order.status === "CONFIRMED") {
-      // Optional: compute free shipping
+  // Auto-create Delhivery shipment only when deliveryChannel is DELHIVERY
+  if (order.status === "CONFIRMED" && order.deliveryChannel !== "LOCAL_DELIVERY" && !order.shipping?.waybill) {
+    try {
       const base = Number(process.env.SHIPPING_BASE_CHARGE || 0);
       const perKg = Number(process.env.SHIPPING_PER_KG_CHARGE || 0);
       const minCharge = Number(process.env.SHIPPING_MIN_CHARGE || 0);
@@ -1256,9 +1261,9 @@ router.patch("/:id/approve-manual", auth, requirePermission("orders"), async (re
         order.shipment_status = "CREATION_FAILED";
         await order.save();
       }
+    } catch (err) {
+      console.error("Auto-shipment failed after manual approval:", err);
     }
-  } catch (err) {
-    console.error("Auto-shipment failed after manual approval:", err);
   }
 
   try {
@@ -1355,7 +1360,9 @@ router.get("/payment-history", auth, requirePermission("orders"), async (req, re
     
     // Enrich with order details
     const orderIds = logs.map(l => l.entityId);
-    const orders = await Order.find({ _id: { $in: orderIds } }).select("customer totalEstimate paymentMethod manualPayment");
+    const orders = await Order.find({ _id: { $in: orderIds } }).select(
+      "customer totalEstimate paymentMethod manualPayment orderSource fulfillmentType status paymentStatus distributorBuyer splitDetails"
+    );
     
     const enriched = logs.map(log => {
       const order = orders.find(o => o._id.toString() === log.entityId);
@@ -1388,20 +1395,22 @@ router.patch("/:id/finalize-cod", auth, requirePermission("orders"), async (req,
   order.paymentStatus = "PAID";
   await order.save();
 
-  try {
-    await createBillFromData({
-      customerData: { phone: order.customer.phone, name: order.customer.name, email: order.customer.email },
-      items: order.items.map(it => ({ product: it.product, variantSku: it.variantSku, quantity: it.quantity })),
-      paymentType: "CASH",
-      existingOrderId: order._id
-    });
-  } catch (err) {
-    console.error("Billing failed after COD finalize:", err);
+  if (!order.billId) {
+    try {
+      await createBillFromData({
+        customerData: { phone: order.customer.phone, name: order.customer.name, email: order.customer.email },
+        items: order.items.map(it => ({ product: it.product, variantSku: it.variantSku, quantity: it.quantity })),
+        paymentType: "CASH",
+        existingOrderId: order._id
+      });
+    } catch (err) {
+      console.error("Billing failed after COD finalize:", err);
+    }
   }
   res.json({ success: true });
 });
 
-// Admin approves Manual/Offline Payment
+// Admin approves Cash / Offline Payment
 router.patch("/:id/approve-cash", auth, requirePermission("orders"), async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: "invalid_id" });
   const order = await Order.findById(req.params.id);
@@ -1427,22 +1436,84 @@ router.patch("/:id/approve-cash", auth, requirePermission("orders"), async (req,
   order.status = "CONFIRMED";
   await order.save();
 
-  // Trigger billing immediately upon confirmation
-  try {
-    await createBillFromData({
-      customerData: { phone: order.customer.phone, name: order.customer.name, email: order.customer.email },
-      items: order.items.map(it => ({ 
-        product: it.product, 
-        quantity: it.quantity,
-        variantSku: it.variantSku 
-      })),
-      paymentType: order.paymentMethod,
-      existingOrderId: order._id
-    });
-  } catch (err) {
-    console.error("Billing failed after approval:", err);
+  // Trigger billing immediately upon confirmation when not already billed
+  if (!order.billId) {
+    try {
+      const bill = await createBillFromData({
+        customerData: { phone: order.customer.phone, name: order.customer.name, email: order.customer.email },
+        items: order.items.map(it => ({ 
+          product: it.product, 
+          quantity: it.quantity,
+          variantSku: it.variantSku 
+        })),
+        paymentType: order.paymentMethod,
+        existingOrderId: order._id
+      });
+      if (bill?._id) order.billId = bill._id;
+    } catch (err) {
+      console.error("Billing failed after approval:", err);
+    }
   }
+
+  // Trigger Delhivery only if deliveryChannel !== LOCAL_DELIVERY
+  if (order.deliveryChannel !== "LOCAL_DELIVERY" && !order.shipping?.waybill) {
+    try {
+      await tryCreateDelhiveryShipment(order);
+    } catch {}
+  }
+
+  try {
+    await AuditLog.create({
+      actorId: req.user.id,
+      actorRole: req.user.role,
+      type: "PAYMENT_VERIFICATION",
+      entityType: "ORDER",
+      entityId: order._id.toString(),
+      note: `Cash payment approved (${order.orderSource === "DISTRIBUTOR" ? "Distributor PO" : "Retailer Order"})`,
+      after: { paymentStatus: order.paymentStatus, status: order.status }
+    });
+  } catch {}
   
+  const fresh = await Order.findById(order._id);
+  res.json({ success: true, order: fresh });
+});
+
+// Admin rejects Cash / Offline Payment (cancels & restores inventory)
+router.patch("/:id/reject-cash", auth, requirePermission("orders"), async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: "invalid_id" });
+  const order = await Order.findById(req.params.id);
+  if (!order) return res.status(404).json({ error: "not_found" });
+  if (order.status !== "PENDING_CASH_APPROVAL") {
+    return res.status(400).json({ error: "not_pending_cash_approval" });
+  }
+
+  order.paymentStatus = "FAILED";
+  order.status = "CANCELLED";
+  order.cancellation = {
+    cancelledBy: "Admin",
+    reason: req.body?.reason || "Cash payment rejected by Admin",
+    cancelledAt: new Date()
+  };
+  await order.save();
+
+  try {
+    await restoreInventoryForOrder(order, { id: req.user?.id, role: req.user?.role || "admin" }, order.cancellation.reason);
+  } catch (stockErr) {
+    console.error("Failed to restore stock on reject-cash:", stockErr);
+  }
+
+  try {
+    await AuditLog.create({
+      actorId: req.user.id,
+      actorRole: req.user.role,
+      type: "PAYMENT_VERIFICATION",
+      entityType: "ORDER",
+      entityId: order._id.toString(),
+      note: `Cash payment rejected (${order.orderSource === "DISTRIBUTOR" ? "Distributor PO" : "Retailer Order"})`,
+      after: { paymentStatus: order.paymentStatus, status: order.status }
+    });
+  } catch {}
+
   res.json({ success: true, order });
 });
 
@@ -1581,7 +1652,8 @@ router.get("/", auth, requirePermission("orders"), async (req, res) => {
   const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
   const filter = {};
   if (status) {
-    filter.status = status;
+    const parts = String(status).split(",").map(s => s.trim()).filter(Boolean);
+    filter.status = parts.length > 1 ? { $in: parts } : parts[0];
   } else {
     // By default, exclude orders waiting for manual payment verification
     filter.status = { $ne: "PENDING_ADMIN_APPROVAL" };
@@ -1616,24 +1688,65 @@ router.patch("/:id/status", auth, requireRole("admin"), async (req, res) => {
   }
 
   if (status) {
-    const allowed = new Set(["NEW", "CONFIRMED", "PROCESSING", "PACKED", "SHIPPED", "DELIVERED", "CANCELLED", "RETURNED", "FULFILLED"]);
+    const allowed = new Set([
+      "NEW",
+      "CONFIRMED",
+      "PROCESSING",
+      "PACKED",
+      "SHIPPED",
+      "OUT_FOR_DELIVERY",
+      "DELIVERED",
+      "CANCELLED",
+      "RETURNED",
+      "FULFILLED"
+    ]);
     if (!allowed.has(status)) return res.status(400).json({ error: "invalid_status" });
+
+    const needsDistributorRecovery =
+      order.status === "FULFILLED" &&
+      status === "DELIVERED" &&
+      ((order.orderSource === "DISTRIBUTOR" && !order.distributorStockAdded) ||
+        (order.fulfillmentType === "DISTRIBUTOR" && order.splitDetails?.status === "ON_HOLD"));
+
     const okTransitions = {
-      NEW: new Set(["CONFIRMED", "PROCESSING", "CANCELLED"]),
+      NEW: new Set(["CONFIRMED", "PROCESSING", "PACKED", "SHIPPED", "OUT_FOR_DELIVERY", "DELIVERED", "FULFILLED", "CANCELLED"]),
       PENDING_CASH_APPROVAL: new Set(["CONFIRMED", "CANCELLED"]),
       PENDING_ADMIN_APPROVAL: new Set(["CONFIRMED", "CANCELLED"]),
-      CONFIRMED: new Set(["PROCESSING", "PACKED", "SHIPPED", "DELIVERED", "FULFILLED", "CANCELLED"]),
-      PROCESSING: new Set(["PACKED", "SHIPPED", "DELIVERED", "FULFILLED", "CANCELLED"]),
-      PACKED: new Set(["SHIPPED", "DELIVERED", "FULFILLED", "CANCELLED"]),
-      SHIPPED: new Set(["DELIVERED", "FULFILLED", "RETURNED"]),
+      CONFIRMED: new Set(["PROCESSING", "PACKED", "SHIPPED", "OUT_FOR_DELIVERY", "DELIVERED", "FULFILLED", "CANCELLED"]),
+      PROCESSING: new Set(["PACKED", "SHIPPED", "OUT_FOR_DELIVERY", "DELIVERED", "FULFILLED", "CANCELLED"]),
+      PACKED: new Set(["SHIPPED", "OUT_FOR_DELIVERY", "DELIVERED", "FULFILLED", "CANCELLED"]),
+      SHIPPED: new Set(["OUT_FOR_DELIVERY", "DELIVERED", "FULFILLED", "RETURNED"]),
+      OUT_FOR_DELIVERY: new Set(["DELIVERED", "FULFILLED", "RETURNED"]),
       DELIVERED: new Set(["FULFILLED", "RETURNED"]),
       CANCELLED: new Set([]),
       RETURNED: new Set([]),
       FULFILLED: new Set([])
     };
     const curr = order.status;
-    if (!okTransitions[curr] || !okTransitions[curr].has(status)) return res.status(400).json({ error: "invalid_transition" });
+    if (!needsDistributorRecovery && (!okTransitions[curr] || !okTransitions[curr].has(status))) {
+      return res.status(400).json({
+        error: "invalid_transition",
+        message: `Cannot transition order from ${curr} to ${status}.`
+      });
+    }
     order.status = status;
+
+    if (status === "CONFIRMED" && ["CASH", "MANUAL"].includes(order.paymentMethod) && order.paymentStatus !== "PAID") {
+      order.paymentStatus = "PAID";
+    }
+    if (status === "DELIVERED" || status === "FULFILLED") {
+      if (["CASH", "CREDIT", "RAZORPAY", "MANUAL"].includes(order.paymentMethod)) {
+        order.paymentStatus = "PAID";
+      }
+      if (order.deliveryChannel === "LOCAL_DELIVERY") {
+        order.localDelivery = order.localDelivery || {};
+        order.localDelivery.status = "DELIVERED";
+        order.localDelivery.deliveredAt = order.localDelivery.deliveredAt || new Date();
+      }
+      if (order.shipping?.waybill) {
+        order.shipping.status = "DELIVERED";
+      }
+    }
 
     if (status === "CANCELLED") {
       order.cancellation = {
@@ -1690,20 +1803,33 @@ router.patch("/:id/status", auth, requireRole("admin"), async (req, res) => {
       } catch (revDistErr) {
         console.error("Failed to reverse distributor wallet on return:", revDistErr);
       }
-    } else if ((status === "DELIVERED" || status === "FULFILLED") && order.orderSource === "DISTRIBUTOR") {
+    } else if (status === "DELIVERED" || status === "FULFILLED") {
       await order.save();
-      // Auto-credit Distributor's read-only inventory when Admin marks purchase order DELIVERED/FULFILLED
-      try {
-        await addStockToDistributorFromOrder(order, { id: req.user?.id, role: req.user?.role || "admin" });
-      } catch (distStockErr) {
-        console.error("Failed to credit distributor inventory:", distStockErr);
+
+      if (!order.billId && order.paymentStatus === "PAID") {
+        try {
+          const bill = await createBillFromData({
+            customerData: { phone: order.customer.phone, name: order.customer.name, email: order.customer.email },
+            items: order.items.map(it => ({ product: it.product, variantSku: it.variantSku, quantity: it.quantity })),
+            paymentType: order.paymentMethod === "COD_20" ? "CASH" : order.paymentMethod,
+            existingOrderId: order._id
+          });
+          if (bill?._id) order.billId = bill._id;
+        } catch {}
       }
-    } else if ((status === "DELIVERED" || status === "FULFILLED") && order.orderSource === "RETAILER" && order.fulfillmentType === "DISTRIBUTOR") {
-      await order.save();
-      try {
-        await settleDistributorOrderOnDelivery(order);
-      } catch (distSettleErr) {
-        console.error("Failed to settle distributor wallet/split on status update:", distSettleErr);
+
+      if (order.orderSource === "DISTRIBUTOR") {
+        try {
+          await addStockToDistributorFromOrder(order, { id: req.user?.id, role: req.user?.role || "admin" });
+        } catch (distStockErr) {
+          console.error("Failed to credit distributor inventory:", distStockErr);
+        }
+      } else if (order.orderSource === "RETAILER" && order.fulfillmentType === "DISTRIBUTOR") {
+        try {
+          await settleDistributorOrderOnDelivery(order);
+        } catch (distSettleErr) {
+          console.error("Failed to settle distributor wallet/split on status update:", distSettleErr);
+        }
       }
     }
 
@@ -1712,7 +1838,8 @@ router.patch("/:id/status", auth, requireRole("admin"), async (req, res) => {
     } catch {}
   }
 
-  const updated = await order.save();
+  await order.save();
+  const updated = await Order.findById(order._id);
   if (!updated) return res.status(404).json({ error: "not_found" });
   res.json(updated);
 });
@@ -1879,18 +2006,63 @@ router.patch("/:id/ship", auth, requireRole("admin"), async (req, res) => {
   res.json({ success: true, order });
 });
 
-// Admin: mark delivered and close
+// Admin: mark delivered and close (works cleanly for any active status, PO recovery, Delhivery or Local Delivery)
 router.patch("/:id/deliver", auth, requireRole("admin"), async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: "invalid_id" });
   const order = await Order.findById(req.params.id);
   if (!order) return res.status(404).json({ error: "not_found" });
-  if (order.status === "CANCELLED") return res.status(400).json({ error: "cancelled_order" });
+  if (["CANCELLED", "RETURNED"].includes(order.status)) {
+    return res.status(400).json({ error: "cancelled_order", message: `Cannot mark a ${order.status} order as delivered.` });
+  }
+
+  const prev2 = order.status;
+  const activeDeliverable = new Set([
+    "NEW",
+    "CONFIRMED",
+    "PROCESSING",
+    "PACKED",
+    "SHIPPED",
+    "OUT_FOR_DELIVERY",
+    "DELIVERED"
+  ]);
+  const isFulfilledRecovery =
+    prev2 === "FULFILLED" &&
+    ((order.orderSource === "DISTRIBUTOR" && !order.distributorStockAdded) ||
+      (order.fulfillmentType === "DISTRIBUTOR" && order.splitDetails?.status === "ON_HOLD"));
+
+  if (!activeDeliverable.has(prev2) && !isFulfilledRecovery) {
+    return res.status(400).json({
+      error: "invalid_transition",
+      message: `Cannot mark order delivered from status '${prev2}'.`
+    });
+  }
+
   order.shipping = order.shipping || {};
   order.shipping.status = "DELIVERED";
-  const prev2 = order.status;
-  if (prev2 !== "SHIPPED") return res.status(400).json({ error: "invalid_transition" });
+  if (order.deliveryChannel === "LOCAL_DELIVERY") {
+    order.localDelivery = order.localDelivery || {};
+    order.localDelivery.status = "DELIVERED";
+    order.localDelivery.deliveredAt = order.localDelivery.deliveredAt || new Date();
+  }
+  if (["CASH", "CREDIT", "RAZORPAY", "MANUAL"].includes(order.paymentMethod)) {
+    order.paymentStatus = "PAID";
+  }
+
   order.status = "DELIVERED";
   await order.save();
+
+  if (!order.billId && order.paymentStatus === "PAID") {
+    try {
+      const bill = await createBillFromData({
+        customerData: { phone: order.customer.phone, name: order.customer.name, email: order.customer.email },
+        items: order.items.map(it => ({ product: it.product, variantSku: it.variantSku, quantity: it.quantity })),
+        paymentType: order.paymentMethod === "COD_20" ? "CASH" : order.paymentMethod,
+        existingOrderId: order._id
+      });
+      if (bill?._id) order.billId = bill._id;
+    } catch {}
+  }
+
   if (order.orderSource === "DISTRIBUTOR") {
     try {
       await addStockToDistributorFromOrder(order, { id: req.user?.id, role: req.user?.role || "admin" });
@@ -1939,7 +2111,59 @@ router.patch("/:id/deliver", auth, requireRole("admin"), async (req, res) => {
     const finalHtml = html.replace(/<\/div>\s*$/, rateButtonHtml + '</div>');
     if (to) await sendEmail({ to, subject: `Order delivered - ${process.env.COMPANY_NAME || "Click2Kart"}`, html: finalHtml });
   } catch {}
-  res.json({ success: true, order });
+  const fresh = await Order.findById(order._id);
+  res.json({ success: true, order: fresh });
+});
+
+// Admin: Download official Delhivery shipping label PDF
+router.get("/:id/delhivery/label", async (req, res) => {
+  try {
+    let tokenStr = "";
+    const authHeader = req.headers.authorization || "";
+    if (authHeader.startsWith("Bearer ")) tokenStr = authHeader.slice(7);
+    else if (req.query.token) tokenStr = String(req.query.token);
+
+    if (!tokenStr) return res.status(401).json({ error: "unauthorized" });
+    let payload;
+    try {
+      payload = jwt.verify(tokenStr, process.env.JWT_SECRET);
+    } catch {
+      return res.status(401).json({ error: "invalid_token" });
+    }
+    if (!["admin", "staff"].includes(payload.role)) {
+      return res.status(403).json({ error: "forbidden" });
+    }
+
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: "invalid_id" });
+    const order = await Order.findById(req.params.id).lean();
+    if (!order) return res.status(404).json({ error: "not_found" });
+    const waybill = order.shipping?.waybill;
+    if (!waybill) return res.status(400).json({ error: "no_waybill", message: "No Delhivery waybill exists for this order." });
+
+    const labelRes = await generateDelhiveryPackingSlip(waybill);
+    if (labelRes.format === "pdf" && labelRes.pdfBuffer) {
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader("Content-Disposition", `inline; filename="label-${waybill}.pdf"`);
+      return res.send(labelRes.pdfBuffer);
+    }
+    return res.json(labelRes.data || labelRes);
+  } catch (err) {
+    res.status(500).json({ error: "label_failed", message: err.message });
+  }
+});
+
+// Admin: Sync live Delhivery tracking for a single order
+router.post("/:id/delhivery/sync", auth, requirePermission("orders"), async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: "invalid_id" });
+  try {
+    const order = await Order.findById(req.params.id);
+    if (!order) return res.status(404).json({ error: "not_found" });
+    const syncRes = await syncSingleOrderDelhiveryStatus(order);
+    const fresh = await Order.findById(order._id);
+    res.json({ success: true, ...syncRes, order: fresh });
+  } catch (err) {
+    res.status(400).json({ error: "sync_failed", message: err.message });
+  }
 });
 
 // Admin: Manual trigger Delhivery Standard (B2C) shipment
