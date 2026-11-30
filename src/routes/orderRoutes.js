@@ -31,6 +31,7 @@ import {
   settleDistributorOrderOnDelivery,
   reverseDistributorWalletOnCancel
 } from "../services/razorpayRoute.service.js";
+import { tryCreateDelhiveryShipment, resolveOrderPickupDetails } from "../services/delhivery.service.js";
 
 const isAdmin = (req) => {
   try {
@@ -147,197 +148,6 @@ const sendRetailerOrderEmail = async ({ order, customer, statusNote }) => {
     console.log(`✅ Order email sent to ${to} for order #${order._id}`);
   } catch (err) {
     console.error("Order notification email failed:", err?.message || err);
-  }
-};
-
-const _sanitize = (s) => String(s || "").trim().replace(/^['"`]+|['"`]+$/g, "").replace(/\/+$/, "");
-const getDelhiveryBase = () => {
-  const url = process.env.DELHIVERY_BASE_URL || "https://track.delhivery.com";
-  return _sanitize(url);
-};
-const getDelhiveryToken = () => String(process.env.DELHIVERY_API_TOKEN || process.env.DELHIVERY_TOKEN || "");
-const getDims = () => ({
-  weight: Number(process.env.DELHIVERY_PACKAGE_WEIGHT || 1),
-  length: Number(process.env.DELHIVERY_PACKAGE_LENGTH || 10),
-  breadth: Number(process.env.DELHIVERY_PACKAGE_WIDTH || 10),
-  height: Number(process.env.DELHIVERY_PACKAGE_HEIGHT || 10)
-});
-
-const tryCreateDelhiveryShipment = async (order) => {
-  try {
-    if (order?.deliveryChannel === "LOCAL_DELIVERY") {
-      console.log(`Order #${order._id} is configured for LOCAL_DELIVERY. Skipping Delhivery.`);
-      return null;
-    }
-    const token = getDelhiveryToken();
-    const base = getDelhiveryBase();
-    if (!token || !base) throw new Error("Delhivery not configured");
-
-    const settings = await Settings.getDefaultSettings();
-    const PICKUP_LOCATION_NAME = String(settings.pickupName || process.env.DELHIVERY_PICKUP_LOCATION || "").trim();
-    if (!PICKUP_LOCATION_NAME) throw new Error("DELHIVERY_PICKUP_LOCATION is not configured in environment or settings");
-
-    console.log("DEBUG PICKUP LOCATION NAME:", PICKUP_LOCATION_NAME);
-
-    // Address extraction: Priority 1: order.shippingAddress, Priority 2: Customer.kyc
-    let addr = order.shippingAddress || {};
-    
-    // If order.shippingAddress is empty, fetch from Customer
-    if (!addr.pincode || !addr.line1) {
-      const cust = await Customer.findOne({ phone: order.customer.phone });
-      if (cust && cust.kyc) {
-        addr = {
-          line1: cust.kyc.addressLine1 || cust.address || "",
-          line2: cust.kyc.addressLine2 || "",
-          city: cust.kyc.city || "",
-          state: cust.kyc.state || "",
-          pincode: cust.kyc.pincode || ""
-        };
-      }
-    }
-
-    if (!addr.pincode) throw new Error("Customer pincode is missing");
-    if (!addr.line1) throw new Error("Customer address is missing");
-    
-    // Logic: RAZORPAY and MANUAL are Prepaid. COD_20 is COD with 80% due.
-    const isPrepaid = order.paymentMethod === "RAZORPAY" || order.paymentMethod === "MANUAL";
-    const paymentMode = isPrepaid ? "Prepaid" : "COD";
-    const codAmount = paymentMode === "COD" ? Math.round(order.codDueAmount || 0) : 0;
-    
-    // Fetch products to get weights
-    const productIds = (order.items || []).map(it => it.product);
-    const products = await Product.find({ _id: { $in: productIds } });
-    
-    let totalWeightGrams = 0;
-    let totalQuantity = 0;
-    (order.items || []).forEach(it => {
-      const p = products.find(prod => prod._id.toString() === it.product.toString());
-      // Check if item has variant sku, use variant weight if available, else product weight
-      let itemWeight = 0;
-      if (p) {
-        if (it.variantSku) {
-          const variant = p.variants?.find(v => v.sku === it.variantSku);
-          itemWeight = variant?.weight || p.weight || 0;
-        } else {
-          itemWeight = p.weight || 0;
-        }
-      }
-      totalWeightGrams += (itemWeight * it.quantity);
-      totalQuantity += it.quantity;
-    });
-
-    // Use totalWeight or 500g (0.5kg)
-    const weightKg = totalWeightGrams > 0 ? (totalWeightGrams / 1000) : 0.5;
-
-    const dims = getDims();
-    
-    // Clean phone number: Just the 10 digits as requested by user
-    const cleanPhone = String(order.customer.phone || "").replace(/\D/g, "").slice(-10);
-
-    // Clean description: Remove non-ASCII/special characters and extra spaces
-    const cleanDesc = (order.items || [])
-      .map(i => i.name)
-      .join(", ")
-      .replace(/[^\x00-\x7F]/g, " ") 
-      .replace(/["']/g, "") 
-      .replace(/\s+/g, " ") 
-      .trim()
-      .slice(0, 50);
-
-    const shipment = {
-      name: String(order.customer.name),
-      add: String(addr.line1),
-      address2: String(addr.line2 || ""),
-      city: String(addr.city),
-      state: String(addr.state),
-      country: "India",
-      phone: String(cleanPhone),
-      pin: String(addr.pincode),
-      order: String(order._id.toString()),
-      payment_mode: paymentMode,
-      products_desc: cleanDesc,
-      cod_amount: Number(codAmount),
-      total_amount: Number(Math.round(order.totalEstimate || 0)),
-      quantity: Number(totalQuantity),
-      weight: Number(weightKg),
-      length: Number(dims.length || 10),
-      breadth: Number(dims.breadth || 10),
-      height: Number(dims.height || 10)
-    };
-
-    const finalPayload = {
-      pickup_location: {
-        name: PICKUP_LOCATION_NAME,
-        add: settings.pickupLine1 || "",
-        address2: settings.pickupLine2 || "",
-        city: settings.pickupCity || "",
-        state: settings.pickupState || "",
-        pin: settings.pickupPincode || "",
-        country: settings.pickupCountry || "India",
-        phone: settings.pickupPhone || ""
-      },
-      shipments: [shipment]
-    };
-
-    console.log("FINAL PAYLOAD (ARRAY):", JSON.stringify(finalPayload));
-
-    // Correct Request: Manual body string concatenation with encodeURIComponent using axios
-    const bodyStr = "format=json&data=" + encodeURIComponent(JSON.stringify(finalPayload));
-    console.log("FINAL BODY SENT TO DELHIVERY:", bodyStr);
-
-    const { data } = await axios.post(`${base}/api/cmu/create.json`, bodyStr, {
-      headers: { 
-        "Authorization": `Token ${token}`,
-        "Content-Type": "application/x-www-form-urlencoded"
-      }
-    });
-    
-    console.log("Delhivery CMU Response:", JSON.stringify(data));
-
-    const pkg = data?.packages?.[0] || data?.shipment_data?.[0];
-    const wbFinal = pkg?.waybill || data?.waybill;
-    
-    const success = (data?.success === true || data?.status === "Success") && !!wbFinal;
-
-    if (success && wbFinal) {
-      order.shipping = {
-        provider: "DELHIVERY",
-        waybill: String(wbFinal),
-        status: pkg?.status?.status || pkg?.status || "CREATED",
-        trackingUrl: `https://www.delhivery.com/track/package/${wbFinal}`
-      };
-      order.shippingAddress = addr;
-      // Update pickup info from settings
-      order.pickupAddress = {
-        line1: settings.pickupLine1 || "",
-        line2: settings.pickupLine2 || "",
-        city: settings.pickupCity || "",
-        state: settings.pickupState || "",
-        pincode: settings.pickupPincode || "",
-        country: settings.pickupCountry || "India"
-      };
-      order.pickupLocationName = PICKUP_LOCATION_NAME;
-      order.sellerGst = settings.companyGst || "";
-      order.status = "SHIPPED";
-      await order.save();
-      return order;
-    }
-    
-    const pkgError = pkg?.remarks?.[0] || pkg?.error || (Array.isArray(pkg?.remarks) ? pkg.remarks.join(", ") : "");
-    const errorMsg = pkgError || data?.message || data?.error || "Delhivery API validation failed";
-    
-    const errObj = new Error(errorMsg);
-    errObj.details = data;
-    throw errObj;
-  } catch (err) {
-    console.error("Delhivery Shipment Exception:", err?.response?.data || err?.message || err);
-    if (err.details || err?.response?.data) {
-      const detailedMsg = JSON.stringify(err.details || err?.response?.data);
-      const e = new Error(`${err.message} | Details: ${detailedMsg}`);
-      e.statusCode = 400;
-      throw e;
-    }
-    throw err;
   }
 };
 
@@ -609,6 +419,15 @@ router.post("/", auth, requireRole("customer"), async (req, res) => {
       }
     }
 
+    const pickupInfo = await resolveOrderPickupDetails(
+      {
+        orderSource: "RETAILER",
+        fulfillmentType: grp.fulfillmentType,
+        assignedDistributor: grp.assignedDistributor
+      },
+      settings
+    );
+
     const doc = await Order.create({
       _id: newOrderId,
       orderSource: "RETAILER",
@@ -628,16 +447,9 @@ router.post("/", auth, requireRole("customer"), async (req, res) => {
         state: cust.kyc?.state || "",
         pincode: cust.kyc?.pincode || ""
       },
-      pickupAddress: {
-        line1: settings.pickupLine1 || "",
-        line2: settings.pickupLine2 || "",
-        city: settings.pickupCity || "",
-        state: settings.pickupState || "",
-        pincode: settings.pickupPincode || "",
-        country: settings.pickupCountry || "India"
-      },
-      pickupLocationName: settings.pickupName || process.env.DELHIVERY_PICKUP_LOCATION || "",
-      sellerGst: settings.companyGst || "",
+      pickupAddress: pickupInfo.pickupAddress,
+      pickupLocationName: pickupInfo.locationName,
+      sellerGst: pickupInfo.sellerGst,
       items: grp.orderItems,
       totalEstimate: grp.payable,
       couponCode: couponCode?.toUpperCase() || "",
@@ -972,6 +784,15 @@ router.post("/create-after-verify", auth, requireRole("customer"), async (req, r
         }
       }
 
+      const pickupInfo = await resolveOrderPickupDetails(
+        {
+          orderSource: "RETAILER",
+          fulfillmentType: grp.fulfillmentType,
+          assignedDistributor: grp.assignedDistributor
+        },
+        settings
+      );
+
       const doc = await Order.create({
         _id: newOrderId,
         orderSource: "RETAILER",
@@ -991,16 +812,9 @@ router.post("/create-after-verify", auth, requireRole("customer"), async (req, r
           state: cust.kyc?.state || "",
           pincode: cust.kyc?.pincode || ""
         },
-        pickupAddress: {
-          line1: settings.pickupLine1 || "",
-          line2: settings.pickupLine2 || "",
-          city: settings.pickupCity || "",
-          state: settings.pickupState || "",
-          pincode: settings.pickupPincode || "",
-          country: settings.pickupCountry || "India"
-        },
-        pickupLocationName: settings.pickupName || process.env.DELHIVERY_PICKUP_LOCATION || "",
-        sellerGst: settings.companyGst || "",
+        pickupAddress: pickupInfo.pickupAddress,
+        pickupLocationName: pickupInfo.locationName,
+        sellerGst: pickupInfo.sellerGst,
         items: grp.orderItems,
         totalEstimate: grp.payable,
         couponCode: couponCode?.toUpperCase() || "",
@@ -1286,6 +1100,15 @@ router.post("/manual-submit", auth, requireRole("customer"), async (req, res) =>
       remainingManual = Math.max(0, remainingManual - groupManualPaid);
       const remainingToPay = Math.max(0, grp.payable - groupCredit);
 
+      const pickupInfo = await resolveOrderPickupDetails(
+        {
+          orderSource: "RETAILER",
+          fulfillmentType: grp.fulfillmentType,
+          assignedDistributor: grp.assignedDistributor
+        },
+        settings
+      );
+
       const doc = await Order.create({
         _id: newOrderId,
         orderSource: "RETAILER",
@@ -1301,16 +1124,9 @@ router.post("/manual-submit", auth, requireRole("customer"), async (req, res) =>
           state: cust.kyc?.state || "",
           pincode: cust.kyc?.pincode || ""
         },
-        pickupAddress: {
-          line1: settings.pickupLine1 || "",
-          line2: settings.pickupLine2 || "",
-          city: settings.pickupCity || "",
-          state: settings.pickupState || "",
-          pincode: settings.pickupPincode || "",
-          country: settings.pickupCountry || "India"
-        },
-        pickupLocationName: settings.pickupName || process.env.DELHIVERY_PICKUP_LOCATION || "",
-        sellerGst: settings.companyGst || "",
+        pickupAddress: pickupInfo.pickupAddress,
+        pickupLocationName: pickupInfo.locationName,
+        sellerGst: pickupInfo.sellerGst,
         items: grp.orderItems,
         totalEstimate: grp.payable,
         couponCode: couponCode?.toUpperCase() || "",
@@ -2133,7 +1949,7 @@ router.post("/:id/delhivery/standard-shipment", auth, requireRole("admin"), asyn
   if (!order) return res.status(404).json({ error: "not_found" });
   
   try {
-    const result = await tryCreateDelhiveryShipment(order);
+    const result = await tryCreateDelhiveryShipment(order, { throwOnError: true });
     return res.json({ success: true, data: result });
   } catch (err) {
     res.status(400).json({ error: err.message || "shipment_creation_failed" });

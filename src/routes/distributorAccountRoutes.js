@@ -224,6 +224,82 @@ router.post("/:id/razorpay-sync", auth, requireRole("admin"), async (req, res) =
   }
 });
 
+// Admin: Approve pending Pickup Address change for a Distributor (SmartOdisha Store workflow)
+router.put("/:id/approve-pickup", auth, requireRole("admin"), async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: "invalid_id" });
+  try {
+    const dist = await Distributor.findById(req.params.id);
+    if (!dist) return res.status(404).json({ error: "not_found" });
+
+    if (!dist.pendingPickupAddress || !dist.pendingPickupAddress.line1) {
+      return res.status(400).json({ error: "no_pending_pickup", message: "No pending pickup address request found." });
+    }
+
+    dist.pickupAddress = {
+      line1: dist.pendingPickupAddress.line1 || "",
+      line2: dist.pendingPickupAddress.line2 || "",
+      city: dist.pendingPickupAddress.city || "",
+      state: dist.pendingPickupAddress.state || "",
+      pincode: dist.pendingPickupAddress.pincode || ""
+    };
+    if (dist.pendingPickupAddress.pickupName) dist.pickupName = dist.pendingPickupAddress.pickupName;
+    if (dist.pendingPickupAddress.pickupPhone) dist.pickupPhone = dist.pendingPickupAddress.pickupPhone;
+    if (dist.pendingPickupAddress.delhiveryPickupLocation) {
+      dist.delhiveryPickupLocation = dist.pendingPickupAddress.delhiveryPickupLocation;
+    }
+
+    dist.pickupAddressStatus = "ACTIVE";
+    dist.pendingPickupAddress = null;
+    dist.pickupAddressRequestedAt = null;
+    await dist.save();
+
+    // Best-effort register updated warehouse in Delhivery
+    try {
+      const { createDelhiveryWarehouse } = await import("../services/delhivery.service.js");
+      const whName =
+        dist.delhiveryPickupLocation ||
+        `C2K_${dist.pickupName || dist.businessName || dist.name}_${dist.pickupAddress.pincode || String(dist._id).slice(-4)}`
+          .toUpperCase()
+          .replace(/[^A-Z0-9_]/g, "_")
+          .slice(0, 48);
+      await createDelhiveryWarehouse({
+        name: whName,
+        address: `${dist.pickupAddress.line1} ${dist.pickupAddress.line2 || ""}`.trim(),
+        city: dist.pickupAddress.city,
+        state: dist.pickupAddress.state,
+        pincode: dist.pickupAddress.pincode,
+        phone: dist.pickupPhone || dist.phone
+      });
+    } catch {}
+
+    const fresh = await Distributor.findById(dist._id).select("-password -otp -otpExpiry").lean();
+    res.json({ success: true, message: "Pickup location approved & activated", distributor: fresh });
+  } catch (err) {
+    console.error("PUT /distributor-accounts/:id/approve-pickup error:", err);
+    res.status(500).json({ error: "approve_pickup_failed" });
+  }
+});
+
+// Admin: Reject pending Pickup Address change for a Distributor
+router.put("/:id/reject-pickup", auth, requireRole("admin"), async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: "invalid_id" });
+  try {
+    const dist = await Distributor.findById(req.params.id);
+    if (!dist) return res.status(404).json({ error: "not_found" });
+
+    dist.pickupAddressStatus = dist.pickupAddress?.line1 ? "ACTIVE" : "NOT_SET";
+    dist.pendingPickupAddress = null;
+    dist.pickupAddressRequestedAt = null;
+    await dist.save();
+
+    const fresh = await Distributor.findById(dist._id).select("-password -otp -otpExpiry").lean();
+    res.json({ success: true, message: "Pickup address change rejected", distributor: fresh });
+  } catch (err) {
+    console.error("PUT /distributor-accounts/:id/reject-pickup error:", err);
+    res.status(500).json({ error: "reject_pickup_failed" });
+  }
+});
+
 // Admin: get single distributor details with read-only inventory, purchase orders, routed orders, and linked retailers
 router.get("/:id", auth, requireRole("admin"), async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: "invalid_id" });

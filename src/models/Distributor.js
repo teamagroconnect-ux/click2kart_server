@@ -33,6 +33,33 @@ const distributorSchema = new mongoose.Schema(
     district: { type: String, trim: true },
     state: { type: String, trim: true },
     pincode: { type: String, trim: true },
+    // Warehouse & Delhivery Pickup Location (SmartOdisha-inspired workflow)
+    pickupAddress: {
+      line1: { type: String, default: "", trim: true },
+      line2: { type: String, default: "", trim: true },
+      city: { type: String, default: "", trim: true },
+      state: { type: String, default: "", trim: true },
+      pincode: { type: String, default: "", trim: true }
+    },
+    pickupName: { type: String, default: "", trim: true },
+    pickupPhone: { type: String, default: "", trim: true },
+    delhiveryPickupLocation: { type: String, default: "", trim: true },
+    pendingPickupAddress: {
+      line1: { type: String, default: "", trim: true },
+      line2: { type: String, default: "", trim: true },
+      city: { type: String, default: "", trim: true },
+      state: { type: String, default: "", trim: true },
+      pincode: { type: String, default: "", trim: true },
+      pickupName: { type: String, default: "", trim: true },
+      pickupPhone: { type: String, default: "", trim: true },
+      delhiveryPickupLocation: { type: String, default: "", trim: true }
+    },
+    pickupAddressStatus: {
+      type: String,
+      enum: ["NOT_SET", "ACTIVE", "PENDING_APPROVAL"],
+      default: "NOT_SET"
+    },
+    pickupAddressRequestedAt: { type: Date },
     bloodGroup: { type: String, trim: true, uppercase: true },
     dob: { type: Date },
     profilePicture: { type: String, trim: true },

@@ -1,6 +1,7 @@
 import express from "express";
 import mongoose from "mongoose";
 import crypto from "crypto";
+import jwt from "jsonwebtoken";
 import { auth, requireRole } from "../middleware/auth.js";
 import Distributor from "../models/Distributor.js";
 import DistributorInventory from "../models/DistributorInventory.js";
@@ -15,7 +16,12 @@ import razorpay from "../lib/razorpay.js";
 import { computeTotals } from "../lib/invoice.js";
 import { createBillFromData } from "../lib/billing.js";
 import { deductInventoryForOrder } from "../services/inventory.service.js";
-import { tryCreateDelhiveryShipment } from "../services/delhivery.service.js";
+import {
+  tryCreateDelhiveryShipment,
+  createDelhiveryWarehouse,
+  generateDelhiveryPackingSlip,
+  syncSingleOrderDelhiveryStatus
+} from "../services/delhivery.service.js";
 import { getUnitDistributorPrice } from "../services/distributorInventory.service.js";
 import { syncDistributorRazorpayAccount } from "../services/razorpayRoute.service.js";
 import { notifyAdmin } from "../lib/socket.js";
@@ -109,7 +115,7 @@ router.get("/me", auth, requireRole("distributor"), async (req, res) => {
   });
 });
 
-// Distributor: Update own profile (supports Razorpay Route KYC/Bank auto-sync)
+// Distributor: Update own profile (supports Pickup Location Approval Workflow + Razorpay Route KYC/Bank auto-sync)
 router.put("/profile", auth, requireRole("distributor"), async (req, res) => {
   const distributor = await Distributor.findById(req.user.id);
   if (!distributor) return res.status(404).json({ error: "not_found" });
@@ -118,8 +124,49 @@ router.put("/profile", auth, requireRole("distributor"), async (req, res) => {
     name, phone, whatsappNumber, bloodGroup, address, city, district, state,
     pincode, bankAccount, profilePicture, dob, panCard, aadhaarCard,
     businessName, legalBusinessName, contactName, businessType, cinNumber,
-    gstNumber, panNumber, upiId, splitPayoutEnabled, autoSyncRazorpay
+    gstNumber, panNumber, upiId, splitPayoutEnabled, autoSyncRazorpay,
+    pickupAddress, pickupName, pickupPhone, delhiveryPickupLocation, currentPassword
   } = req.body || {};
+
+  const cleanStr = (v) => (v != null ? String(v).trim() : "");
+
+  // Check if Pickup Location fields are being modified
+  const isPickupAddressObjSent = pickupAddress && typeof pickupAddress === "object";
+  const pickupAddressDiff =
+    isPickupAddressObjSent &&
+    (cleanStr(pickupAddress.line1) !== cleanStr(distributor.pickupAddress?.line1) ||
+      cleanStr(pickupAddress.line2) !== cleanStr(distributor.pickupAddress?.line2) ||
+      cleanStr(pickupAddress.city) !== cleanStr(distributor.pickupAddress?.city) ||
+      cleanStr(pickupAddress.state) !== cleanStr(distributor.pickupAddress?.state) ||
+      cleanStr(pickupAddress.pincode) !== cleanStr(distributor.pickupAddress?.pincode));
+
+  const isPickupMetaChanged =
+    (pickupName !== undefined && cleanStr(pickupName) !== cleanStr(distributor.pickupName)) ||
+    (pickupPhone !== undefined && cleanStr(pickupPhone) !== cleanStr(distributor.pickupPhone)) ||
+    (delhiveryPickupLocation !== undefined &&
+      cleanStr(delhiveryPickupLocation) !== cleanStr(distributor.delhiveryPickupLocation));
+
+  const isPickupChanged = Boolean(pickupAddressDiff || isPickupMetaChanged);
+  const hasExistingActivePickup = Boolean(distributor.pickupAddress?.line1 && distributor.pickupAddress?.pincode);
+
+  // Changing an existing active pickup location requires current password verification (SmartOdisha rule)
+  if (isPickupChanged && hasExistingActivePickup) {
+    if (!currentPassword) {
+      return res.status(400).json({
+        error: "current_password_required",
+        message: "Current password is required to submit a pickup location change."
+      });
+    }
+    if (distributor.password) {
+      const ok = await distributor.comparePassword(currentPassword);
+      if (!ok) {
+        return res.status(401).json({
+          error: "invalid_password",
+          message: "Invalid current password."
+        });
+      }
+    }
+  }
 
   if (name != null) distributor.name = String(name).trim();
   if (phone != null) distributor.phone = String(phone).trim();
@@ -157,6 +204,70 @@ router.put("/profile", auth, requireRole("distributor"), async (req, res) => {
   if (upiId != null) distributor.upiId = String(upiId).trim();
   if (splitPayoutEnabled != null) distributor.splitPayoutEnabled = Boolean(splitPayoutEnabled);
 
+  // Apply Pickup Location logic (First-time instant activation vs Pending Admin Approval)
+  let pickupPendingApproval = false;
+  if (isPickupChanged) {
+    const nextAddr = isPickupAddressObjSent
+      ? {
+          line1: cleanStr(pickupAddress.line1),
+          line2: cleanStr(pickupAddress.line2),
+          city: cleanStr(pickupAddress.city),
+          state: cleanStr(pickupAddress.state),
+          pincode: cleanStr(pickupAddress.pincode)
+        }
+      : {
+          line1: distributor.pickupAddress?.line1 || "",
+          line2: distributor.pickupAddress?.line2 || "",
+          city: distributor.pickupAddress?.city || "",
+          state: distributor.pickupAddress?.state || "",
+          pincode: distributor.pickupAddress?.pincode || ""
+        };
+
+    if (!hasExistingActivePickup) {
+      distributor.pickupAddress = nextAddr;
+      if (pickupName !== undefined) distributor.pickupName = cleanStr(pickupName);
+      if (pickupPhone !== undefined) distributor.pickupPhone = cleanStr(pickupPhone);
+      if (delhiveryPickupLocation !== undefined) {
+        distributor.delhiveryPickupLocation = cleanStr(delhiveryPickupLocation);
+      }
+      distributor.pickupAddressStatus = nextAddr.line1 && nextAddr.pincode ? "ACTIVE" : "NOT_SET";
+      distributor.pendingPickupAddress = null;
+      distributor.pickupAddressRequestedAt = null;
+
+      if (distributor.pickupAddressStatus === "ACTIVE") {
+        const whName =
+          distributor.delhiveryPickupLocation ||
+          `C2K_${distributor.pickupName || distributor.businessName || distributor.name}_${nextAddr.pincode}`
+            .toUpperCase()
+            .replace(/[^A-Z0-9_]/g, "_")
+            .slice(0, 48);
+        try {
+          await createDelhiveryWarehouse({
+            name: whName,
+            address: `${nextAddr.line1} ${nextAddr.line2 || ""}`.trim(),
+            city: nextAddr.city,
+            state: nextAddr.state,
+            pincode: nextAddr.pincode,
+            phone: distributor.pickupPhone || distributor.phone
+          });
+        } catch {}
+      }
+    } else {
+      distributor.pendingPickupAddress = {
+        ...nextAddr,
+        pickupName: pickupName !== undefined ? cleanStr(pickupName) : (distributor.pickupName || ""),
+        pickupPhone: pickupPhone !== undefined ? cleanStr(pickupPhone) : (distributor.pickupPhone || ""),
+        delhiveryPickupLocation:
+          delhiveryPickupLocation !== undefined
+            ? cleanStr(delhiveryPickupLocation)
+            : (distributor.delhiveryPickupLocation || "")
+      };
+      distributor.pickupAddressStatus = "PENDING_APPROVAL";
+      distributor.pickupAddressRequestedAt = new Date();
+      pickupPendingApproval = true;
+    }
+  }
+
   await distributor.save();
 
   let gatewaySync = null;
@@ -170,7 +281,17 @@ router.put("/profile", auth, requireRole("distributor"), async (req, res) => {
   }
 
   const fresh = await Distributor.findById(req.user.id).select("-password -otp -otpExpiry").lean();
-  res.json({ ...fresh, ...(gatewaySync ? { gatewaySync } : {}) });
+  res.json({
+    ...fresh,
+    pickupPendingApproval,
+    ...(pickupPendingApproval
+      ? {
+          pickupMessage:
+            "New pickup location submitted for admin approval. Your current pickup location remains active until approved."
+        }
+      : {}),
+    ...(gatewaySync ? { gatewaySync } : {})
+  });
 });
 
 // Distributor: Verify & Sync Razorpay Route Linked Account
@@ -444,6 +565,144 @@ router.patch("/routed-orders/:id/pack-status", auth, requireRole("distributor"),
   } catch {}
 
   res.json(order);
+});
+
+// Distributor: Create Delhivery Shipment for Routed Order (uses Distributor's Pickup Warehouse)
+router.post("/routed-orders/:id/shipment/create", auth, requireRole("distributor"), async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: "invalid_id" });
+  try {
+    const order = await Order.findOne({
+      _id: req.params.id,
+      assignedDistributor: req.user.id,
+      orderSource: "RETAILER"
+    });
+    if (!order) return res.status(404).json({ error: "not_found" });
+    if (["CANCELLED", "RETURNED", "DELIVERED", "FULFILLED"].includes(order.status)) {
+      return res.status(400).json({ error: "invalid_status", message: `Cannot ship order in ${order.status} status.` });
+    }
+    if (order.deliveryChannel === "LOCAL_DELIVERY") {
+      return res.status(400).json({ error: "local_delivery_order", message: "Order is configured for Local Delivery." });
+    }
+    if (order.shipping?.waybill) {
+      return res.json({
+        success: true,
+        alreadyExists: true,
+        waybill: order.shipping.waybill,
+        trackingUrl: order.shipping.trackingUrl,
+        order
+      });
+    }
+
+    const updated = await tryCreateDelhiveryShipment(order, { throwOnError: true });
+    try {
+      await AuditLog.create({
+        actorId: req.user.id,
+        actorRole: "distributor",
+        type: "ORDER_SHIPMENT_CREATED",
+        entityType: "ORDER",
+        entityId: order._id.toString(),
+        note: `Distributor created Delhivery shipment (Waybill: ${updated?.shipping?.waybill || ""})`
+      });
+    } catch {}
+
+    return res.json({
+      success: true,
+      waybill: updated?.shipping?.waybill,
+      trackingUrl: updated?.shipping?.trackingUrl,
+      order: updated
+    });
+  } catch (err) {
+    console.error("POST /distributor/routed-orders/:id/shipment/create error:", err);
+    return res.status(err.statusCode || 400).json({
+      error: "shipment_creation_failed",
+      message: err.message || "Failed to create Delhivery shipment"
+    });
+  }
+});
+
+// Distributor: Download Delhivery Shipping Label / Packing Slip PDF (supports Bearer or ?token=)
+router.get("/routed-orders/:id/shipment/label", async (req, res) => {
+  try {
+    let tokenStr = "";
+    const authHeader = req.headers.authorization || "";
+    if (authHeader.startsWith("Bearer ")) tokenStr = authHeader.slice(7);
+    else if (req.query.token) tokenStr = String(req.query.token);
+
+    if (!tokenStr) return res.status(401).json({ error: "unauthorized" });
+    let payload;
+    try {
+      payload = jwt.verify(tokenStr, process.env.JWT_SECRET);
+    } catch {
+      return res.status(401).json({ error: "invalid_token" });
+    }
+    if (!["distributor", "admin"].includes(payload.role)) {
+      return res.status(403).json({ error: "forbidden" });
+    }
+
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: "invalid_id" });
+    const query =
+      payload.role === "admin"
+        ? { _id: req.params.id }
+        : { _id: req.params.id, assignedDistributor: payload.id, orderSource: "RETAILER" };
+    const order = await Order.findOne(query).lean();
+    if (!order) return res.status(404).json({ error: "not_found" });
+
+    const waybill = order.shipping?.waybill;
+    if (!waybill) return res.status(400).json({ error: "no_waybill", message: "Waybill not generated yet." });
+
+    const labelRes = await generateDelhiveryPackingSlip(waybill);
+    if (labelRes.format === "pdf" && labelRes.pdfBuffer) {
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader("Content-Disposition", `inline; filename="label-${waybill}.pdf"`);
+      return res.send(labelRes.pdfBuffer);
+    }
+    return res.json(labelRes.data || labelRes);
+  } catch (err) {
+    console.error("GET /distributor/routed-orders/:id/shipment/label error:", err);
+    return res.status(500).json({ error: "label_generation_failed", message: err.message });
+  }
+});
+
+// Distributor: Sync live Delhivery tracking for one routed order
+router.post("/routed-orders/:id/shipment/sync", auth, requireRole("distributor"), async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: "invalid_id" });
+  try {
+    const order = await Order.findOne({
+      _id: req.params.id,
+      assignedDistributor: req.user.id,
+      orderSource: "RETAILER"
+    });
+    if (!order) return res.status(404).json({ error: "not_found" });
+
+    const syncRes = await syncSingleOrderDelhiveryStatus(order);
+    return res.json({ success: true, ...syncRes, order });
+  } catch (err) {
+    return res.status(400).json({ error: "sync_failed", message: err.message });
+  }
+});
+
+// Distributor: Sync live tracking for all active shipped routed orders
+router.post("/routed-orders/sync-all", auth, requireRole("distributor"), async (req, res) => {
+  try {
+    const orders = await Order.find({
+      assignedDistributor: req.user.id,
+      orderSource: "RETAILER",
+      "shipping.waybill": { $exists: true, $ne: "" },
+      status: { $nin: ["DELIVERED", "FULFILLED", "CANCELLED", "RETURNED"] }
+    });
+
+    let updatedCount = 0;
+    for (const ord of orders) {
+      try {
+        const resSync = await syncSingleOrderDelhiveryStatus(ord);
+        if (resSync?.hasChanged) updatedCount++;
+      } catch {}
+    }
+
+    res.json({ success: true, totalOrders: orders.length, updatedCount });
+  } catch (err) {
+    res.status(500).json({ error: "bulk_sync_failed", message: err.message });
+  }
 });
 
 // Distributor: View own Purchase Orders placed to Admin
