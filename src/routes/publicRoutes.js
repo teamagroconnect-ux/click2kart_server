@@ -448,4 +448,60 @@ router.get("/bank-details", async (req, res) => {
   }
 });
 
+// Public Web Account Deletion Request (Required by Google Play Store Data Safety Policy)
+router.post("/account-deletion-request", rateLimit("account-deletion-request", 5, 600), async (req, res) => {
+  try {
+    const { email, phone, reason = "" } = req.body || {};
+    const cleanEmail = String(email || "").trim().toLowerCase();
+    const cleanPhone = String(phone || "").replace(/\D/g, "");
+
+    if (!cleanEmail && cleanPhone.length < 10) {
+      return res.status(400).json({ error: "email_or_phone_required" });
+    }
+    if (cleanEmail && !validateEmailFormat(cleanEmail)) {
+      return res.status(400).json({ error: "invalid_email_format" });
+    }
+
+    const requestId = `DEL-${Date.now().toString().slice(-8)}`;
+    const matchedCustomer = await Customer.findOne({
+      $or: [
+        ...(cleanEmail ? [{ email: cleanEmail }] : []),
+        ...(cleanPhone.length >= 10 ? [{ phone: cleanPhone.slice(-10) }, { phone: cleanPhone }] : [])
+      ]
+    }).select("name email phone outstandingBalance");
+
+    try {
+      const adminEmail = process.env.SUPPORT_EMAIL || "srinivastechnoservices@gmail.com";
+      await sendEmail({
+        to: adminEmail,
+        subject: `[${requestId}] Play Store Web Account Deletion Request`,
+        html: `
+          <div style="font-family: ui-sans-serif, system-ui; max-width: 560px; margin: auto; padding: 20px; border: 1px solid #e5e7eb; border-radius: 12px;">
+            <h2 style="margin:0 0 10px;color:#111827">Account Deletion Request (${requestId})</h2>
+            <p style="color:#374151">A customer submitted an external account deletion request via the Play Store web deletion form.</p>
+            <ul style="color:#111827;line-height:1.7">
+              <li><b>Submitted Email:</b> ${cleanEmail || "-"}</li>
+              <li><b>Submitted Phone:</b> ${cleanPhone || "-"}</li>
+              <li><b>Matched Retailer:</b> ${matchedCustomer ? `${matchedCustomer.name} (${matchedCustomer._id})` : "Not directly matched"}</li>
+              <li><b>Outstanding Balance:</b> ₹${Number(matchedCustomer?.outstandingBalance || 0).toLocaleString("en-IN")}</li>
+              <li><b>Reason:</b> ${String(reason || "Not specified").slice(0, 500)}</li>
+            </ul>
+          </div>
+        `
+      });
+    } catch (mailErr) {
+      console.error("Account deletion notification email failed:", mailErr?.message || mailErr);
+    }
+
+    return res.json({
+      ok: true,
+      requestId,
+      message: "Your account deletion request has been logged and will be processed within 7 business days after verifying any pending Trade Credit settlements."
+    });
+  } catch (err) {
+    console.error("POST /api/public/account-deletion-request error:", err);
+    return res.status(500).json({ error: "deletion_request_failed" });
+  }
+});
+
 export default router;

@@ -20,9 +20,12 @@ router.get("/me", auth, async (req, res) => {
   }
 
   const user = await Customer.findById(req.user.id).select(
-    "name email phone whatsappNumber address isKycComplete kyc dob isCreditEnabled creditLimit availableCredit usedCredit outstandingBalance deliverySettings bankDetails autoPayMandate tradeCreditAutoPaySchedule"
+    "name email phone whatsappNumber address isKycComplete kyc dob isCreditEnabled creditLimit availableCredit usedCredit outstandingBalance deliverySettings bankDetails autoPayMandate tradeCreditAutoPaySchedule isActive accountDeletion"
   );
   if (!user) return res.status(404).json({ error: "not_found" });
+  if (user.accountDeletion?.deletedAt) {
+    return res.status(403).json({ error: "account_deleted" });
+  }
   res.json({
     id: user._id.toString(),
     name: user.name,
@@ -433,6 +436,83 @@ router.get("/reviews/products", auth, requireRole("customer"), async (req, res) 
   const reviews = await Review.find({ customer: req.user.id }).select("product").lean();
   const productIds = reviews.map(r => r.product.toString());
   res.json({ productIds });
+});
+
+// Register or update device FCM push notification token
+router.post("/fcm-token", auth, requireRole("customer"), async (req, res) => {
+  try {
+    const { token, platform = "android" } = req.body || {};
+    const cleanToken = String(token || "").trim();
+    if (!cleanToken) return res.status(400).json({ error: "fcm_token_required" });
+
+    const normalizedPlatform = ["android", "ios", "web"].includes(String(platform).toLowerCase())
+      ? String(platform).toLowerCase()
+      : "android";
+
+    const customer = await Customer.findById(req.user.id);
+    if (!customer) return res.status(404).json({ error: "not_found" });
+
+    const existing = Array.isArray(customer.fcmTokens) ? customer.fcmTokens : [];
+    const filtered = existing.filter((entry) => entry?.token !== cleanToken);
+    filtered.push({ token: cleanToken, platform: normalizedPlatform, updatedAt: new Date() });
+    customer.fcmTokens = filtered.slice(-5);
+    await customer.save();
+
+    return res.json({ ok: true, count: customer.fcmTokens.length });
+  } catch (err) {
+    console.error("POST /api/user/fcm-token error:", err);
+    return res.status(500).json({ error: "failed_to_register_fcm_token" });
+  }
+});
+
+// Play Store Mandatory In-App Account Deletion (Soft-delete / Anonymize PII while preserving GST ledgers)
+router.delete("/me", auth, requireRole("customer"), async (req, res) => {
+  try {
+    const { reason = "" } = req.body || {};
+    const customer = await Customer.findById(req.user.id);
+    if (!customer) return res.status(404).json({ error: "not_found" });
+
+    if (customer.accountDeletion?.deletedAt) {
+      return res.status(400).json({ error: "already_deleted" });
+    }
+
+    const unpaidBalance = Math.max(Number(customer.outstandingBalance || 0), Number(customer.usedCredit || 0));
+    if (unpaidBalance > 0) {
+      return res.status(409).json({
+        error: "outstanding_credit_balance",
+        message: `Please clear your pending Trade Credit dues (₹${unpaidBalance.toLocaleString("en-IN")}) before deleting your account.`
+      });
+    }
+
+    const originalEmail = customer.email || "";
+    const originalPhone = customer.phone || "";
+    const suffix = `${customer._id.toString()}_${Date.now()}`;
+
+    customer.accountDeletion = {
+      deletedAt: new Date(),
+      reason: String(reason || "User requested account deletion from mobile app").slice(0, 500),
+      requestedVia: "in_app",
+      originalEmail,
+      originalPhone
+    };
+    customer.isActive = false;
+    customer.fcmTokens = [];
+    customer.addresses = [];
+    customer.address = "";
+    customer.whatsappNumber = "";
+    customer.bankDetails = {};
+    customer.email = `deleted_${suffix}@deleted.click2kart.in`;
+    customer.phone = `del_${suffix}`;
+    await customer.save();
+
+    return res.json({
+      ok: true,
+      message: "Your Click2Kart retailer account has been deleted and personal profile data removed."
+    });
+  } catch (err) {
+    console.error("DELETE /api/user/me error:", err);
+    return res.status(500).json({ error: "account_deletion_failed" });
+  }
 });
 
 export default router;

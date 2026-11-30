@@ -646,6 +646,7 @@ router.post("/prepare-payment", auth, requireRole("customer"), async (req, res) 
     });
     const checksum = crypto.createHash("sha256").update(JSON.stringify({ items, paymentMethod, amountPaise, creditToUse })).digest("hex");
     return res.json({
+      keyId: process.env.RAZORPAY_KEY_ID || "",
       razorpayOrderId: rp.id,
       amountPaise: rp.amount,
       creditToUse,

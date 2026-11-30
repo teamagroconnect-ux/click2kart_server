@@ -186,6 +186,9 @@ router.post("/customer/login", rateLimit("customer-login", 10, 600), async (req,
 
   const user = await Customer.findOne({ email: email.toLowerCase().trim() });
   if (!user) return res.status(404).json({ error: "user_not_found" });
+  if (user.accountDeletion?.deletedAt) {
+    return res.status(403).json({ error: "account_deleted" });
+  }
   if (user.isActive === false && user.approvalStatus !== 'pending' && user.approvalStatus !== 'rejected') {
     return res.status(403).json({ error: "account_deactivated" });
   }
@@ -273,6 +276,7 @@ router.post("/customer/login-otp/send", rateLimit("customer-otp-login", 3, 600),
   if (!validateEmailFormat(email)) return res.status(400).json({ error: "invalid_email_format" });
   const user = await Customer.findOne({ email: String(email).toLowerCase().trim() });
   if (!user) return res.status(404).json({ error: "user_not_found" });
+  if (user.accountDeletion?.deletedAt) return res.status(403).json({ error: "account_deleted" });
   if (!user.isActive) return res.status(403).json({ error: "account_pending_approval" });
   const otp = Math.floor(1000 + Math.random() * 9000).toString();
   const expiresAt = new Date(Date.now() + 10 * 60 * 1000);

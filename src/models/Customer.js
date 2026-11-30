@@ -98,6 +98,20 @@ const customerSchema = new mongoose.Schema(
     deliverySettings: {
       delhiveryEnabled: { type: Boolean, default: true },
       localDeliveryEnabled: { type: Boolean, default: false }
+    },
+    fcmTokens: [
+      {
+        token: { type: String, required: true, trim: true },
+        platform: { type: String, enum: ["android", "ios", "web"], default: "android" },
+        updatedAt: { type: Date, default: Date.now }
+      }
+    ],
+    accountDeletion: {
+      deletedAt: { type: Date, default: null },
+      reason: { type: String, default: "" },
+      requestedVia: { type: String, enum: ["in_app", "web", "admin", ""], default: "" },
+      originalEmail: { type: String, default: "" },
+      originalPhone: { type: String, default: "" }
     }
   },
   { timestamps: true }
