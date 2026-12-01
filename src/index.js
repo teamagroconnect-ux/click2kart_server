@@ -8,6 +8,7 @@ import { warmCache } from "./lib/cacheWarmer.js";
 import { startBirthdayScheduler } from "./lib/birthdayScheduler.js";
 import { startOrderSyncScheduler } from "./lib/orderSyncScheduler.js";
 import { startInterestAccrualScheduler } from "./lib/interestAccrualScheduler.js";
+import { isPushEnabled } from "./lib/push.js";
 import http from "http";
 import { initSocket } from "./lib/socket.js";
 import Admin from "./models/Admin.js";
@@ -110,6 +111,9 @@ const start = async () => {
 
   // Warm cache on start (async to not block server start)
   warmCache().catch(err => console.error("Warming Error:", err));
+
+  // Initialize the FCM push sender on boot. Logs whether push is configured.
+  isPushEnabled().catch(() => {});
 
   await ensureDefaultAdmin();
   startBirthdayScheduler();
