@@ -5,6 +5,7 @@ import Customer from "../models/Customer.js";
 import OTP from "../models/OTP.js";
 import Distributor from "../models/Distributor.js";
 import { sendOTP, sendEmail } from "../lib/mailer.js";
+import { sendToCustomer } from "../lib/push.js";
 import { rateLimit } from "../middleware/rateLimit.js";
 
 const router = express.Router();
@@ -201,6 +202,13 @@ router.post("/customer/login", rateLimit("customer-login", 10, 600), async (req,
     process.env.JWT_SECRET,
     { expiresIn: "7d" }
   );
+
+  // Fire-and-forget login welcome/security notification (no-op until FCM configured)
+  sendToCustomer(user, {
+    title: "Welcome back to Click2Kart 👋",
+    body: `Hi ${user.name || "Retailer"}, you just signed in. Tap to browse fresh wholesale deals.`,
+    data: { route: "/" }
+  }).catch(() => {});
 
   res.json({
     token,

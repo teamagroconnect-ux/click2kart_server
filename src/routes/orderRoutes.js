@@ -13,6 +13,7 @@ import { createBillFromData } from "../lib/billing.js";
 import { sendEmail, renderMail } from "../lib/mailer.js";
 import AuditLog from "../models/AuditLog.js";
 import { notifyAdmin } from "../lib/socket.js";
+import { sendToCustomerId } from "../lib/push.js";
 import fetch from "node-fetch";
 import axios from "axios";
 import Settings from "../models/Settings.js";
@@ -546,6 +547,12 @@ router.post("/", auth, requireRole("customer"), async (req, res) => {
     await Coupon.findByIdAndUpdate(couponId, { $inc: { usedCount: 1 } });
   }
 
+  sendToCustomerId(cust._id, {
+    title: "Order placed 🧾",
+    body: `Order #${String(createdOrders[0]._id).slice(-6).toUpperCase()} (₹${Number(createdOrders[0].totalEstimate || 0).toLocaleString("en-IN")}) is confirmed.`,
+    data: { route: `/orders/confirmation/${createdOrders[0]._id}`, orderId: String(createdOrders[0]._id) }
+  }).catch(() => {});
+
   res.status(201).json({
     order: createdOrders[0],
     orders: createdOrders,
@@ -996,6 +1003,11 @@ router.post("/verify-payment", async (req, res) => {
         ]
       });
       if (to) await sendEmail({ to, subject: `Payment confirmed - ${process.env.COMPANY_NAME || "Click2Kart"}`, html });
+      sendToCustomerId(order.customer?.id, {
+        title: "Payment confirmed ✅",
+        body: `We received your payment for order #${String(order._id).slice(-6).toUpperCase()}. Preparing your shipment.`,
+        data: { route: `/orders/confirmation/${order._id}`, orderId: String(order._id) }
+      }).catch(() => {});
     } catch {}
 
     if (order.deliveryChannel === "DELHIVERY") {
@@ -1279,6 +1291,11 @@ router.patch("/:id/approve-manual", auth, requirePermission("orders"), async (re
       ]
     });
     if (to) await sendEmail({ to, subject: `Payment approved - ${process.env.COMPANY_NAME || "Click2Kart"}`, html });
+    sendToCustomerId(order.customer?.id, {
+      title: "Payment approved ✅",
+      body: `Your payment for order #${String(order._id).slice(-6).toUpperCase()} is verified. Order confirmed.`,
+      data: { route: `/orders/confirmation/${order._id}`, orderId: String(order._id) }
+    }).catch(() => {});
   } catch {}
 
   try {
@@ -1333,6 +1350,11 @@ router.patch("/:id/reject-manual", auth, requirePermission("orders"), async (req
       ]
     });
     if (to) await sendEmail({ to, subject: `Payment rejected - ${process.env.COMPANY_NAME || "Click2Kart"}`, html });
+    sendToCustomerId(order.customer?.id, {
+      title: "Payment could not be verified ⚠️",
+      body: `Order #${String(order._id).slice(-6).toUpperCase()} was cancelled. Please contact support or resubmit the payment.`,
+      data: { route: `/orders/confirmation/${order._id}`, orderId: String(order._id) }
+    }).catch(() => {});
   } catch {}
 
   try {
@@ -2003,6 +2025,11 @@ router.patch("/:id/ship", auth, requireRole("admin"), async (req, res) => {
       ]
     });
     if (to) await sendEmail({ to, subject: `Order shipped - ${process.env.COMPANY_NAME || "Click2Kart"}`, html });
+    sendToCustomerId(order.customer?.id, {
+      title: "Order shipped 🚚",
+      body: `Order #${String(order._id).slice(-6).toUpperCase()} is on the way${order.shipping?.waybill ? ` (AWB ${order.shipping.waybill})` : ""}.`,
+      data: { route: `/orders/confirmation/${order._id}`, orderId: String(order._id) }
+    }).catch(() => {});
   } catch {}
   res.json({ success: true, order });
 });
@@ -2111,6 +2138,11 @@ router.patch("/:id/deliver", auth, requireRole("admin"), async (req, res) => {
     `;
     const finalHtml = html.replace(/<\/div>\s*$/, rateButtonHtml + '</div>');
     if (to) await sendEmail({ to, subject: `Order delivered - ${process.env.COMPANY_NAME || "Click2Kart"}`, html: finalHtml });
+    sendToCustomerId(order.customer?.id, {
+      title: "Order delivered 📦",
+      body: `Order #${String(order._id).slice(-6).toUpperCase()} has been delivered. Tap to rate your order.`,
+      data: { route: `/orders/confirmation/${order._id}`, orderId: String(order._id) }
+    }).catch(() => {});
   } catch {}
   const fresh = await Order.findById(order._id);
   res.json({ success: true, order: fresh });

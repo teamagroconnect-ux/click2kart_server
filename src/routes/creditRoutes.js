@@ -15,6 +15,7 @@ import {
 } from "../services/credit.service.js";
 import { runReconciliation } from "../services/reconciliation.service.js";
 import { sendEmail, renderMail } from "../lib/mailer.js";
+import { sendToCustomerId } from "../lib/push.js";
 
 // Business Credit Line Models and Services
 import BusinessCreditApplication from "../models/BusinessCreditApplication.js";
@@ -1480,6 +1481,11 @@ router.post("/admin/notify-outstanding", auth, requirePermission("customers"), a
           subject: `Payment Reminder: Outstanding Credit Balance Due - ${company}`,
           html
         });
+        sendToCustomerId(retailer._id, {
+          title: "Credit repayment due 💳",
+          body: `Outstanding ₹${outAmount.toLocaleString("en-IN")} on your wholesale credit line. Please clear dues to avoid late charges.`,
+          data: { route: "/credit" }
+        }).catch(() => {});
         sentCount++;
       } catch (mailErr) {
         console.error(`Failed to send credit reminder to ${retailer.email}:`, mailErr);

@@ -4,6 +4,7 @@ import { auth, requireRole } from "../middleware/auth.js";
 import SupportTicket from "../models/SupportTicket.js";
 import Order from "../models/Order.js";
 import { notifyAdmin, getIO } from "../lib/socket.js";
+import { sendToCustomerId } from "../lib/push.js";
 
 const router = express.Router();
 
@@ -85,6 +86,12 @@ router.post("/:id/messages", auth, async (req, res) => {
     io.emit(`ticket_update_${ticket._id}`, ticket);
     if (sender === 'user') {
       notifyAdmin("ticket_message", { ticketId: ticket._id, message });
+    } else {
+      sendToCustomerId(ticket.user, {
+        title: "Support replied 💬",
+        body: message ? String(message).slice(0, 120) : "You have a new reply on your support ticket.",
+        data: { route: "/profile" }
+      }).catch(() => {});
     }
 
     res.json(ticket);
@@ -212,6 +219,12 @@ router.post("/:id/upload-image", auth, async (req, res) => {
     io.emit(`ticket_update_${ticket._id}`, ticket);
     if (sender === 'user') {
       notifyAdmin("ticket_message", { ticketId: ticket._id, message: "Sent an image" });
+    } else {
+      sendToCustomerId(ticket.user, {
+        title: "Support sent an update 📎",
+        body: "New attachment/update on your support ticket. Tap to view.",
+        data: { route: "/profile" }
+      }).catch(() => {});
     }
 
     res.json(ticket);

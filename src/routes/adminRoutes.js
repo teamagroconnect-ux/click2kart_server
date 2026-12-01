@@ -7,6 +7,7 @@ import OfflineCustomer from "../models/OfflineCustomer.js";
 import Bill from "../models/Bill.js";
 import Distributor from "../models/Distributor.js";
 import { sendEmail } from "../lib/mailer.js";
+import { sendToCustomer } from "../lib/push.js";
 
 import Admin from "../models/Admin.js";
 import Settings from "../models/Settings.js";
@@ -635,6 +636,11 @@ router.post("/customers/:id/approve", auth, requirePermission("customers"), asyn
       });
     } catch {}
   }
+  sendToCustomer(updated, {
+    title: "Account approved 🎉",
+    body: `Welcome ${updated.name || "Retailer"}! Complete your KYC to unlock wholesale ordering.`,
+    data: { route: "/verify-kyc" }
+  }).catch(() => {});
   res.json({ approved: true, customer: updated });
 });
 
@@ -683,6 +689,11 @@ router.post("/customers/:id/approve-kyc", auth, requirePermission("customers"), 
       });
     } catch {}
   }
+  sendToCustomer(updated, {
+    title: "KYC verified ✅",
+    body: `Congratulations ${updated.name || "Retailer"}! Your business KYC is approved. Wholesale rates unlocked.`,
+    data: { route: "/products" }
+  }).catch(() => {});
   res.json({ approved: true, customer: updated });
 });
 
@@ -727,6 +738,11 @@ router.post("/customers/:id/reject-kyc", auth, requirePermission("customers"), a
     } catch {}
   }
 
+  sendToCustomer(updated, {
+    title: "KYC needs correction ⚠️",
+    body: `Please re-upload your documents: ${rejectionReason}`,
+    data: { route: "/verify-kyc" }
+  }).catch(() => {});
   res.json({ rejected: true, customer: updated });
 });
 
