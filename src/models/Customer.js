@@ -114,12 +114,19 @@ const customerSchema = new mongoose.Schema(
       creditAlerts: { type: Boolean, default: true },
       offersPromos: { type: Boolean, default: true }
     },
+    // Account deletion is a request → admin-approval workflow. `deletedAt` is
+    // only set once an admin approves; until then the account stays usable.
     accountDeletion: {
       deletedAt: { type: Date, default: null },
       reason: { type: String, default: "" },
       requestedVia: { type: String, enum: ["in_app", "web", "admin", ""], default: "" },
       originalEmail: { type: String, default: "" },
-      originalPhone: { type: String, default: "" }
+      originalPhone: { type: String, default: "" },
+      status: { type: String, enum: ["", "PENDING", "APPROVED", "REJECTED"], default: "" },
+      requestedAt: { type: Date, default: null },
+      reviewedAt: { type: Date, default: null },
+      reviewedBy: { type: String, default: "" },
+      rejectionReason: { type: String, default: "" }
     }
   },
   { timestamps: true }

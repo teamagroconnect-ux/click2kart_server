@@ -3,6 +3,7 @@ import mongoose from "mongoose";
 import { auth, requireRole } from "../middleware/auth.js";
 import Customer from "../models/Customer.js";
 import Review from "../models/Review.js";
+import { notifyAdmin } from "../lib/socket.js";
 
 const router = express.Router();
 
@@ -46,7 +47,10 @@ router.get("/me", auth, async (req, res) => {
     bankDetails: user.bankDetails || {},
     autoPayMandate: user.autoPayMandate || { status: "NOT_REGISTERED" },
     tradeCreditAutoPaySchedule: user.tradeCreditAutoPaySchedule || {},
-    notificationPrefs: user.notificationPrefs || { orderUpdates: true, creditAlerts: true, offersPromos: true }
+    notificationPrefs: user.notificationPrefs || { orderUpdates: true, creditAlerts: true, offersPromos: true },
+    deletionStatus: user.accountDeletion?.status || "",
+    deletionRequestedAt: user.accountDeletion?.requestedAt || null,
+    deletionRejectionReason: user.accountDeletion?.rejectionReason || ""
   });
 });
 
@@ -488,7 +492,8 @@ router.post("/fcm-token", auth, requireRole("customer"), async (req, res) => {
   }
 });
 
-// Play Store Mandatory In-App Account Deletion (Soft-delete / Anonymize PII while preserving GST ledgers)
+// In-app account deletion REQUEST. Deletion is NOT performed here — it is
+// queued for admin approval. The account stays active until an admin approves.
 router.delete("/me", auth, requireRole("customer"), async (req, res) => {
   try {
     const { reason = "" } = req.body || {};
@@ -498,43 +503,50 @@ router.delete("/me", auth, requireRole("customer"), async (req, res) => {
     if (customer.accountDeletion?.deletedAt) {
       return res.status(400).json({ error: "already_deleted" });
     }
+    if (customer.accountDeletion?.status === "PENDING") {
+      return res.status(400).json({
+        error: "request_already_pending",
+        message: "Your account deletion request is already pending admin approval."
+      });
+    }
 
     const unpaidBalance = Math.max(Number(customer.outstandingBalance || 0), Number(customer.usedCredit || 0));
     if (unpaidBalance > 0) {
       return res.status(409).json({
         error: "outstanding_credit_balance",
-        message: `Please clear your pending Trade Credit dues (₹${unpaidBalance.toLocaleString("en-IN")}) before deleting your account.`
+        message: `Please clear your pending Trade Credit dues (₹${unpaidBalance.toLocaleString("en-IN")}) before requesting account deletion.`
       });
     }
 
-    const originalEmail = customer.email || "";
-    const originalPhone = customer.phone || "";
-    const suffix = `${customer._id.toString()}_${Date.now()}`;
-
-    customer.accountDeletion = {
-      deletedAt: new Date(),
-      reason: String(reason || "User requested account deletion from mobile app").slice(0, 500),
-      requestedVia: "in_app",
-      originalEmail,
-      originalPhone
-    };
-    customer.isActive = false;
-    customer.fcmTokens = [];
-    customer.addresses = [];
-    customer.address = "";
-    customer.whatsappNumber = "";
-    customer.bankDetails = {};
-    customer.email = `deleted_${suffix}@deleted.click2kart.in`;
-    customer.phone = `del_${suffix}`;
+    if (!customer.accountDeletion) customer.accountDeletion = {};
+    customer.accountDeletion.status = "PENDING";
+    customer.accountDeletion.requestedAt = new Date();
+    customer.accountDeletion.reason = String(reason || "User requested account deletion from mobile app").slice(0, 500);
+    customer.accountDeletion.requestedVia = "in_app";
+    customer.accountDeletion.originalEmail = customer.email || "";
+    customer.accountDeletion.originalPhone = customer.phone || "";
+    customer.accountDeletion.reviewedAt = null;
+    customer.accountDeletion.reviewedBy = "";
+    customer.accountDeletion.rejectionReason = "";
     await customer.save();
+
+    // Alert admins in real-time so they can review the request.
+    notifyAdmin("account_deletion_request", {
+      customerId: String(customer._id),
+      name: customer.name,
+      phone: customer.phone,
+      reason: customer.accountDeletion.reason,
+      requestedAt: customer.accountDeletion.requestedAt
+    });
 
     return res.json({
       ok: true,
-      message: "Your Click2Kart retailer account has been deleted and personal profile data removed."
+      pendingApproval: true,
+      message: "Your account deletion request has been submitted. Our team will review and process it shortly."
     });
   } catch (err) {
     console.error("DELETE /api/user/me error:", err);
-    return res.status(500).json({ error: "account_deletion_failed" });
+    return res.status(500).json({ error: "account_deletion_request_failed" });
   }
 });
 

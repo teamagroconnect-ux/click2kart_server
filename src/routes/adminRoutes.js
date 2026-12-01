@@ -753,6 +753,109 @@ router.post("/customers/:id/skip", auth, requirePermission("customers"), async (
   res.json({ skipped: true, customer: updated });
 });
 
+// -------- Account Deletion Requests (admin approval workflow) --------
+
+// Anonymize PII / soft-delete the customer. `deletedAt` marks the account as
+// truly deleted; logging in afterwards is blocked by the auth middleware.
+const performAccountDeletion = (customer, { via = "admin", reason = "", reviewedBy = "" } = {}) => {
+  const suffix = `${customer._id.toString()}_${Date.now()}`;
+  const originalEmail = customer.accountDeletion?.originalEmail || customer.email || "";
+  const originalPhone = customer.accountDeletion?.originalPhone || customer.phone || "";
+
+  customer.accountDeletion.deletedAt = new Date();
+  customer.accountDeletion.status = "APPROVED";
+  customer.accountDeletion.reviewedAt = new Date();
+  customer.accountDeletion.reviewedBy = reviewedBy;
+  customer.accountDeletion.reason = reason || customer.accountDeletion.reason || "";
+  customer.accountDeletion.requestedVia = customer.accountDeletion.requestedVia || via;
+  customer.accountDeletion.originalEmail = originalEmail;
+  customer.accountDeletion.originalPhone = originalPhone;
+
+  customer.isActive = false;
+  customer.fcmTokens = [];
+  customer.addresses = [];
+  customer.address = "";
+  customer.whatsappNumber = "";
+  customer.bankDetails = {};
+  customer.email = `deleted_${suffix}@deleted.click2kart.in`;
+  customer.phone = `del_${suffix}`;
+};
+
+// List all pending account deletion requests.
+router.get("/deletion-requests", auth, requirePermission("customers"), async (req, res) => {
+  try {
+    const items = await Customer.find({ "accountDeletion.status": "PENDING" })
+      .select("name email phone kyc.businessName accountDeletion isKycComplete createdAt")
+      .sort({ "accountDeletion.requestedAt": -1 })
+      .lean();
+    res.json(items);
+  } catch (err) {
+    console.error("GET /admin/deletion-requests error:", err);
+    res.status(500).json({ error: "server_error" });
+  }
+});
+
+// Approve a deletion request → performs the actual soft-delete/anonymize.
+router.post("/deletion-requests/:id/approve", auth, requirePermission("customers"), async (req, res) => {
+  try {
+    const customer = await Customer.findById(req.params.id);
+    if (!customer) return res.status(404).json({ error: "not_found" });
+    if (customer.accountDeletion?.deletedAt) return res.status(400).json({ error: "already_deleted" });
+    if (!customer.accountDeletion) customer.accountDeletion = {};
+
+    // Capture the token + notify the retailer BEFORE PII is wiped.
+    await sendToCustomer(customer, {
+      title: "Account deletion approved",
+      body: "Your Click2Kart retailer account has been closed as requested. Thank you for your business."
+    }).catch(() => {});
+
+    performAccountDeletion(customer, {
+      via: customer.accountDeletion.requestedVia || "admin",
+      reason: customer.accountDeletion.reason || "",
+      reviewedBy: req.user?.email || req.user?.name || "Admin"
+    });
+    await customer.save();
+
+    res.json({ approved: true });
+  } catch (err) {
+    console.error("POST /admin/deletion-requests/:id/approve error:", err);
+    res.status(500).json({ error: "server_error" });
+  }
+});
+
+// Reject a deletion request → keep the account active and notify the retailer.
+router.post("/deletion-requests/:id/reject", auth, requirePermission("customers"), async (req, res) => {
+  try {
+    const { reason } = req.body || {};
+    const rejectionReason =
+      reason && reason.trim()
+        ? reason.trim()
+        : "Your account deletion request was reviewed and declined. Please contact support for details.";
+
+    const customer = await Customer.findByIdAndUpdate(
+      req.params.id,
+      {
+        "accountDeletion.status": "REJECTED",
+        "accountDeletion.reviewedAt": new Date(),
+        "accountDeletion.reviewedBy": req.user?.email || req.user?.name || "Admin",
+        "accountDeletion.rejectionReason": rejectionReason
+      },
+      { new: true }
+    );
+    if (!customer) return res.status(404).json({ error: "not_found" });
+
+    await sendToCustomer(customer, {
+      title: "Deletion request declined",
+      body: rejectionReason
+    }).catch(() => {});
+
+    res.json({ rejected: true });
+  } catch (err) {
+    console.error("POST /admin/deletion-requests/:id/reject error:", err);
+    res.status(500).json({ error: "server_error" });
+  }
+});
+
 // Top buyers analytics
 router.get("/analytics/top-buyers", auth, requireRole("admin"), async (req, res) => {
   const Order = (await import("../models/Order.js")).default;
