@@ -3,7 +3,7 @@ import { auth, requireRole } from "../middleware/auth.js";
 import Product from "../models/Product.js";
 import Customer from "../models/Customer.js";
 import { sendLowStockEmail } from "../lib/notifications.js";
-import { sendToCustomer, isPushEnabled } from "../lib/push.js";
+import { sendToCustomer, isPushEnabled, broadcastToAllCustomers } from "../lib/push.js";
 
 const router = express.Router();
 
@@ -45,20 +45,12 @@ router.post("/send", auth, requireRole("admin"), async (req, res) => {
       return res.json({ success: true, targeted: 1, ...result, enabled: await isPushEnabled() });
     }
 
-    const customers = await Customer.find({ "fcmTokens.0": { $exists: true } }).select("fcmTokens");
-    let sent = 0;
-    let failed = 0;
-    for (const c of customers) {
-      const r = await sendToCustomer(c, payload);
-      sent += r.sent || 0;
-      failed += r.failed || 0;
-    }
-
+    const result = await broadcastToAllCustomers(payload);
     res.json({
       success: true,
-      broadcast: customers.length,
-      sent,
-      failed,
+      broadcast: result.tokens || 0,
+      sent: result.sent || 0,
+      failed: result.failed || 0,
       enabled: await isPushEnabled()
     });
   } catch (err) {

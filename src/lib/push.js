@@ -129,4 +129,36 @@ export const sendToCustomerId = async (customerId, payload) => {
   }
 };
 
-export default { isPushEnabled, sendToTokens, sendToCustomer, sendToCustomerId };
+/**
+ * Broadcast a push notification to EVERY retailer that has a registered device.
+ * Tokens are de-duplicated and sent in chunks of 500 (FCM multicast limit).
+ * Cheap no-op when push is not configured. Never throws — safe to call
+ * fire-and-forget from any route: `broadcastToAllCustomers(p).catch(() => {})`.
+ */
+export const broadcastToAllCustomers = async ({ title, body, data } = {}) => {
+  if (!(await init())) return { sent: 0, failed: 0, skipped: true };
+  try {
+    const customers = await Customer.find({ "fcmTokens.0": { $exists: true } }).select("fcmTokens");
+    const tokens = new Set();
+    for (const c of customers) {
+      for (const t of c.fcmTokens || []) {
+        const tk = typeof t === "string" ? t : t?.token;
+        if (tk) tokens.add(tk);
+      }
+    }
+    const list = [...tokens];
+    let sent = 0;
+    let failed = 0;
+    for (let i = 0; i < list.length; i += 500) {
+      const r = await sendToTokens(list.slice(i, i + 500), { title, body, data });
+      sent += r.sent || 0;
+      failed += r.failed || 0;
+    }
+    return { sent, failed, tokens: list.length, skipped: false };
+  } catch (err) {
+    console.warn("[push] broadcast failed:", err.message);
+    return { sent: 0, failed: 0, skipped: false, error: err.message };
+  }
+};
+
+export default { isPushEnabled, sendToTokens, sendToCustomer, sendToCustomerId, broadcastToAllCustomers };

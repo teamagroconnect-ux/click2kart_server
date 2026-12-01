@@ -3,6 +3,7 @@ import mongoose from "mongoose";
 import Coupon from "../models/Coupon.js";
 import Admin from "../models/Admin.js";
 import { auth, requireRole } from "../middleware/auth.js";
+import { broadcastToAllCustomers } from "../lib/push.js";
 
 const router = express.Router();
 
@@ -27,6 +28,16 @@ router.post("/", auth, requireRole("admin"), async (req, res) => {
     maxTotalSales: Number(maxTotalSales || 0),
     isActive: isActive === false ? false : true
   });
+
+  // Notify every active retailer about the new coupon. Fire-and-forget.
+  if (doc.isActive) {
+    const off = doc.type === "PERCENT" ? `${doc.value}% off` : `₹${doc.value} off`;
+    broadcastToAllCustomers({
+      title: "New Coupon 🎟️",
+      body: `Use code ${doc.code} for ${off} on your next order.`,
+      data: { route: "/" }
+    }).catch(() => {});
+  }
 
   res.status(201).json(doc);
 });

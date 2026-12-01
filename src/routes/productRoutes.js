@@ -12,6 +12,7 @@ import Customer from "../models/Customer.js";
 import Review from "../models/Review.js";
 import jwt from "jsonwebtoken";
 import { getOrSetCache, delCache, getCacheVersion, bumpCacheVersion } from "../lib/redis.js";
+import { broadcastToAllCustomers } from "../lib/push.js";
 
 const router = express.Router();
 
@@ -559,6 +560,16 @@ router.post("/", auth, requirePermission("products"), async (req, res) => {
   } catch {}
   await bumpCacheVersion("products:grouped");
   await bumpCacheVersion("products:list");
+
+  // Notify every active retailer about the new (live) product. Fire-and-forget.
+  if (doc.isActive) {
+    broadcastToAllCustomers({
+      title: "New Arrival on Click2Kart 🛍️",
+      body: `${doc.name} is now live — tap to view pricing and bulk deals.`,
+      data: { route: `/product/${doc._id}` }
+    }).catch(() => {});
+  }
+
   res.status(201).json(doc);
 });
 

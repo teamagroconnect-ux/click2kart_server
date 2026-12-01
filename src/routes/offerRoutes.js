@@ -2,6 +2,7 @@ import express from "express";
 import Offer from "../models/Offer.js";
 import Admin from "../models/Admin.js";
 import { auth, requireRole } from "../middleware/auth.js";
+import { broadcastToAllCustomers } from "../lib/push.js";
 
 const router = express.Router();
 
@@ -18,6 +19,17 @@ router.get("/", async (req, res) => {
 router.post("/", auth, requireRole("admin"), async (req, res) => {
   try {
     const doc = await Offer.create(req.body);
+
+    // Notify every active retailer about the new live offer. Fire-and-forget.
+    if (doc.isActive && (!doc.endDate || new Date(doc.endDate) >= new Date())) {
+      const suffix = doc.discountPercent ? ` — up to ${doc.discountPercent}% off!` : "";
+      broadcastToAllCustomers({
+        title: "New Offer 🎉",
+        body: `${doc.title}${suffix} Tap to explore.`,
+        data: { route: "/" }
+      }).catch(() => {});
+    }
+
     res.status(201).json(doc);
   } catch (err) {
     res.status(400).json({ error: err.message });
