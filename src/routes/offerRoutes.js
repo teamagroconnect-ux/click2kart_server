@@ -27,7 +27,7 @@ router.post("/", auth, requireRole("admin"), async (req, res) => {
         title: "New Offer 🎉",
         body: `${doc.title}${suffix} Tap to explore.`,
         category: "offers",
-        data: { route: "/" }
+        data: { route: "/products" }
       }).catch(() => {});
     }
 
