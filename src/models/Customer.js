@@ -106,6 +106,14 @@ const customerSchema = new mongoose.Schema(
         updatedAt: { type: Date, default: Date.now }
       }
     ],
+    // Per-user push notification opt-ins (synced from the app Settings page).
+    // Defaults to true (opt-out model) so important updates reach retailers
+    // unless they explicitly turn a category off.
+    notificationPrefs: {
+      orderUpdates: { type: Boolean, default: true },
+      creditAlerts: { type: Boolean, default: true },
+      offersPromos: { type: Boolean, default: true }
+    },
     accountDeletion: {
       deletedAt: { type: Date, default: null },
       reason: { type: String, default: "" },

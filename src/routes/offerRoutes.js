@@ -26,6 +26,7 @@ router.post("/", auth, requireRole("admin"), async (req, res) => {
       broadcastToAllCustomers({
         title: "New Offer 🎉",
         body: `${doc.title}${suffix} Tap to explore.`,
+        category: "offers",
         data: { route: "/" }
       }).catch(() => {});
     }

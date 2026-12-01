@@ -1484,6 +1484,7 @@ router.post("/admin/notify-outstanding", auth, requirePermission("customers"), a
         sendToCustomerId(retailer._id, {
           title: "Credit repayment due 💳",
           body: `Outstanding ₹${outAmount.toLocaleString("en-IN")} on your wholesale credit line. Please clear dues to avoid late charges.`,
+          category: "credit",
           data: { route: "/credit" }
         }).catch(() => {});
         sentCount++;

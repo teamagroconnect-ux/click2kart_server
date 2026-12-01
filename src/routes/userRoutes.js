@@ -20,7 +20,7 @@ router.get("/me", auth, async (req, res) => {
   }
 
   const user = await Customer.findById(req.user.id).select(
-    "name email phone whatsappNumber address isKycComplete kyc dob isCreditEnabled creditLimit availableCredit usedCredit outstandingBalance deliverySettings bankDetails autoPayMandate tradeCreditAutoPaySchedule isActive accountDeletion"
+    "name email phone whatsappNumber address isKycComplete kyc dob isCreditEnabled creditLimit availableCredit usedCredit outstandingBalance deliverySettings bankDetails autoPayMandate tradeCreditAutoPaySchedule isActive accountDeletion notificationPrefs"
   );
   if (!user) return res.status(404).json({ error: "not_found" });
   if (user.accountDeletion?.deletedAt) {
@@ -45,8 +45,31 @@ router.get("/me", auth, async (req, res) => {
     deliverySettings: user.deliverySettings || { delhiveryEnabled: true, localDeliveryEnabled: false },
     bankDetails: user.bankDetails || {},
     autoPayMandate: user.autoPayMandate || { status: "NOT_REGISTERED" },
-    tradeCreditAutoPaySchedule: user.tradeCreditAutoPaySchedule || {}
+    tradeCreditAutoPaySchedule: user.tradeCreditAutoPaySchedule || {},
+    notificationPrefs: user.notificationPrefs || { orderUpdates: true, creditAlerts: true, offersPromos: true }
   });
+});
+
+// Save the retailer's per-category push notification opt-ins so the server
+// can filter broadcasts accordingly.
+router.put("/notification-prefs", auth, requireRole("customer"), async (req, res) => {
+  try {
+    const { orderUpdates, creditAlerts, offersPromos } = req.body || {};
+    const customer = await Customer.findById(req.user.id);
+    if (!customer) return res.status(404).json({ error: "not_found" });
+
+    const prefs = { ...(customer.notificationPrefs || {}) };
+    if (typeof orderUpdates === "boolean") prefs.orderUpdates = orderUpdates;
+    if (typeof creditAlerts === "boolean") prefs.creditAlerts = creditAlerts;
+    if (typeof offersPromos === "boolean") prefs.offersPromos = offersPromos;
+    customer.notificationPrefs = prefs;
+    await customer.save();
+
+    return res.json({ ok: true, notificationPrefs: customer.notificationPrefs });
+  } catch (err) {
+    console.error("PUT /api/user/notification-prefs error:", err);
+    return res.status(500).json({ error: "failed_to_save_notification_prefs" });
+  }
 });
 
 router.get("/kyc", auth, requireRole("customer"), async (req, res) => {

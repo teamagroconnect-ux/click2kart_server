@@ -550,6 +550,7 @@ router.post("/", auth, requireRole("customer"), async (req, res) => {
   sendToCustomerId(cust._id, {
     title: "Order placed 🧾",
     body: `Order #${String(createdOrders[0]._id).slice(-6).toUpperCase()} (₹${Number(createdOrders[0].totalEstimate || 0).toLocaleString("en-IN")}) is confirmed.`,
+    category: "orders",
     data: { route: `/orders/confirmation/${createdOrders[0]._id}`, orderId: String(createdOrders[0]._id) }
   }).catch(() => {});
 
@@ -1006,6 +1007,7 @@ router.post("/verify-payment", async (req, res) => {
       sendToCustomerId(order.customer?.id, {
         title: "Payment confirmed ✅",
         body: `We received your payment for order #${String(order._id).slice(-6).toUpperCase()}. Preparing your shipment.`,
+        category: "orders",
         data: { route: `/orders/confirmation/${order._id}`, orderId: String(order._id) }
       }).catch(() => {});
     } catch {}
@@ -1294,6 +1296,7 @@ router.patch("/:id/approve-manual", auth, requirePermission("orders"), async (re
     sendToCustomerId(order.customer?.id, {
       title: "Payment approved ✅",
       body: `Your payment for order #${String(order._id).slice(-6).toUpperCase()} is verified. Order confirmed.`,
+      category: "orders",
       data: { route: `/orders/confirmation/${order._id}`, orderId: String(order._id) }
     }).catch(() => {});
   } catch {}
@@ -1353,6 +1356,7 @@ router.patch("/:id/reject-manual", auth, requirePermission("orders"), async (req
     sendToCustomerId(order.customer?.id, {
       title: "Payment could not be verified ⚠️",
       body: `Order #${String(order._id).slice(-6).toUpperCase()} was cancelled. Please contact support or resubmit the payment.`,
+      category: "orders",
       data: { route: `/orders/confirmation/${order._id}`, orderId: String(order._id) }
     }).catch(() => {});
   } catch {}
@@ -2028,6 +2032,7 @@ router.patch("/:id/ship", auth, requireRole("admin"), async (req, res) => {
     sendToCustomerId(order.customer?.id, {
       title: "Order shipped 🚚",
       body: `Order #${String(order._id).slice(-6).toUpperCase()} is on the way${order.shipping?.waybill ? ` (AWB ${order.shipping.waybill})` : ""}.`,
+      category: "orders",
       data: { route: `/orders/confirmation/${order._id}`, orderId: String(order._id) }
     }).catch(() => {});
   } catch {}
@@ -2141,6 +2146,7 @@ router.patch("/:id/deliver", auth, requireRole("admin"), async (req, res) => {
     sendToCustomerId(order.customer?.id, {
       title: "Order delivered 📦",
       body: `Order #${String(order._id).slice(-6).toUpperCase()} has been delivered. Tap to rate your order.`,
+      category: "orders",
       data: { route: `/orders/confirmation/${order._id}`, orderId: String(order._id) }
     }).catch(() => {});
   } catch {}

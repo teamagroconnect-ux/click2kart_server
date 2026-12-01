@@ -74,6 +74,22 @@ const init = () => {
 
 export const isPushEnabled = async () => Boolean(await init());
 
+// Maps a notification category to the Customer.notificationPrefs field that
+// controls it. A payload without a category is always delivered (critical
+// account/service messages). Prefs are opt-out: only an explicit `false` blocks.
+const CATEGORY_FIELD = {
+  orders: "orderUpdates",
+  credit: "creditAlerts",
+  offers: "offersPromos"
+};
+
+const allowsCategory = (customer, category) => {
+  if (!category) return true;
+  const field = CATEGORY_FIELD[category];
+  if (!field) return true;
+  return customer?.notificationPrefs?.[field] !== false;
+};
+
 /**
  * Send a push notification to a list of FCM device tokens.
  * Returns { sent, failed, skipped } and never throws.
@@ -107,8 +123,10 @@ export const sendToTokens = async (tokens, { title, body, data } = {}) => {
 
 /**
  * Send a push notification to a Customer document (uses its saved fcmTokens).
+ * Respects the customer's notificationPrefs for the given payload.category.
  */
-export const sendToCustomer = async (customer, payload) => {
+export const sendToCustomer = async (customer, payload = {}) => {
+  if (!allowsCategory(customer, payload.category)) return { sent: 0, failed: 0, skipped: true };
   const tokens = (customer?.fcmTokens || []).map((t) => (typeof t === "string" ? t : t?.token)).filter(Boolean);
   return sendToTokens(tokens, payload);
 };
@@ -122,7 +140,7 @@ export const sendToCustomerId = async (customerId, payload) => {
   if (!customerId) return { sent: 0, failed: 0, skipped: true };
   if (!(await init())) return { sent: 0, failed: 0, skipped: true };
   try {
-    const customer = await Customer.findById(customerId).select("fcmTokens");
+    const customer = await Customer.findById(customerId).select("fcmTokens notificationPrefs");
     return await sendToCustomer(customer, payload);
   } catch {
     return { sent: 0, failed: 0, skipped: true };
@@ -135,12 +153,13 @@ export const sendToCustomerId = async (customerId, payload) => {
  * Cheap no-op when push is not configured. Never throws — safe to call
  * fire-and-forget from any route: `broadcastToAllCustomers(p).catch(() => {})`.
  */
-export const broadcastToAllCustomers = async ({ title, body, data } = {}) => {
+export const broadcastToAllCustomers = async ({ title, body, data, category } = {}) => {
   if (!(await init())) return { sent: 0, failed: 0, skipped: true };
   try {
-    const customers = await Customer.find({ "fcmTokens.0": { $exists: true } }).select("fcmTokens");
+    const customers = await Customer.find({ "fcmTokens.0": { $exists: true } }).select("fcmTokens notificationPrefs");
     const tokens = new Set();
     for (const c of customers) {
+      if (!allowsCategory(c, category)) continue;
       for (const t of c.fcmTokens || []) {
         const tk = typeof t === "string" ? t : t?.token;
         if (tk) tokens.add(tk);

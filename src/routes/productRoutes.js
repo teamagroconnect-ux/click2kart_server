@@ -21,6 +21,12 @@ const _recCache = new Map(); // key -> { expire:number, data:any }
 const _now = () => Date.now();
 const _mkKey = (id, cart) => `${id}|${(cart||[]).join(",")}`;
 
+// Price-drop push guards: avoid spamming retailers on tiny or ping-pong edits.
+const PRICE_DROP_MIN_ABS = 1;        // ignore drops smaller than ₹1
+const PRICE_DROP_MIN_PERCENT = 1;    // ignore drops smaller than 1%
+const PRICE_DROP_COOLDOWN_MS = 24 * 60 * 60 * 1000; // max 1 alert / product / 24h
+const _priceDropNotifiedAt = new Map(); // productId -> last notified timestamp
+
 const getViewerRole = (req) => {
   try {
     const header = req.headers.authorization || "";
@@ -566,6 +572,7 @@ router.post("/", auth, requirePermission("products"), async (req, res) => {
     broadcastToAllCustomers({
       title: "New Arrival on Click2Kart 🛍️",
       body: `${doc.name} is now live — tap to view pricing and bulk deals.`,
+      category: "offers",
       data: { route: `/product/${doc._id}` }
     }).catch(() => {});
   }
@@ -718,6 +725,27 @@ router.put("/:id", auth, requirePermission("products"), async (req, res) => {
   } catch {}
   await bumpCacheVersion("products:grouped");
   await bumpCacheVersion("products:list");
+
+  // Notify retailers when an ACTIVE product's price drops meaningfully.
+  // Guards: a real decrease (min ₹1 AND min 1%) and at most one alert per
+  // product per 24h, so quick/vendor edits never turn into push spam.
+  if (updated.isActive && beforeDoc && payload.price != null) {
+    const oldPrice = Number(beforeDoc.price || 0);
+    const newPrice = Number(updated.price || 0);
+    const drop = oldPrice - newPrice;
+    const pct = oldPrice > 0 ? (drop / oldPrice) * 100 : 0;
+    const lastAt = _priceDropNotifiedAt.get(String(updated._id)) || 0;
+    if (drop >= PRICE_DROP_MIN_ABS && pct >= PRICE_DROP_MIN_PERCENT && Date.now() - lastAt > PRICE_DROP_COOLDOWN_MS) {
+      _priceDropNotifiedAt.set(String(updated._id), Date.now());
+      broadcastToAllCustomers({
+        title: "Price Drop 📉",
+        body: `${updated.name} is now ₹${newPrice.toLocaleString("en-IN")} (was ₹${oldPrice.toLocaleString("en-IN")}). Grab it before it's gone!`,
+        category: "offers",
+        data: { route: `/product/${updated._id}` }
+      }).catch(() => {});
+    }
+  }
+
   res.json(updated);
 });
 

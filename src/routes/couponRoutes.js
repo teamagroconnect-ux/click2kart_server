@@ -35,6 +35,7 @@ router.post("/", auth, requireRole("admin"), async (req, res) => {
     broadcastToAllCustomers({
       title: "New Coupon 🎟️",
       body: `Use code ${doc.code} for ${off} on your next order.`,
+      category: "offers",
       data: { route: "/" }
     }).catch(() => {});
   }
